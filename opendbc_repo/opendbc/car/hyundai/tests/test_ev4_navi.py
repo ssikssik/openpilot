@@ -13,7 +13,7 @@ from opendbc.car.hyundai.values import CAR, HyundaiFlags
 def ev4(request, monkeypatch):
   params = Mock()
   params.get_int.return_value = 0
-  params.get_bool.side_effect = lambda key: key == 'ControlsReady'
+  params.get_bool.side_effect = lambda key: key in ('ControlsReady', 'VehicleNaviSectionAvgControl')
   params.get.return_value = '{0: {}, 1: {}, 2: {}}'
   monkeypatch.setattr(carstate, 'Params', lambda: params)
   monkeypatch.setattr(hyundaicanfd, 'Params', lambda: params)
@@ -544,7 +544,7 @@ def test_ev4_363_range_average_activates_overrides_and_releases(ev4, monkeypatch
   # PV5 (canfd_wrapped_navi) also registers CANFD_NAVI_POSITION_363 and honors avg > 0.
   params = Mock()
   params.get_int.return_value = 0
-  params.get_bool.side_effect = lambda key: key == 'ControlsReady'
+  params.get_bool.side_effect = lambda key: key in ('ControlsReady', 'VehicleNaviSectionAvgControl')
   params.get.return_value = '{0: {}, 1: {}, 2: {}}'
   monkeypatch.setattr(carstate, 'Params', lambda: params)
   monkeypatch.setattr(hyundaicanfd, 'Params', lambda: params)
@@ -798,6 +798,51 @@ def test_ev4_section_end_clears_matching_380_kind7_zone(ev4):
   assert state.ev4Section is None
   assert not ret.vehicleNaviSectionActive
   assert not state.vehicleNaviSpeedZoneActive
+
+
+def test_ev4_094_start_does_not_activate_early_on_kind7_and_holds_after_mapsource_drop(ev4):
+  """Regression for 0000034e--2b1a03be10 (2026-11-27): 0x094 5560m 80kph announced at -1996m,
+  0x364 MapSource=2 + unconfirmed 0x093 kind=7 at -622m must NOT activate section early,
+  then MapSource 2->1 at start activates and holds 80 kph across the section."""
+  state, parsers, packer = ev4
+  state.controls_ready_count = 122
+  bus = parsers[Bus.pt].bus
+
+  ev4_094_5560_80 = bytes.fromhex('0000000000000000cc07798b0000116a' + 'ff' * 16)
+  ev4_093_kind7_80 = packer.make_can_msg(carstate.CANFD_NAVI_PROFILE_MSG, bus, {
+    'PROLONG_VALUE': 0x117, 'PROLONG_OFFSET': 0, 'PROLONG_CYCLIC_COUNTER': 1, 'PROLONG_PATH_INDEX': 8, 'PROLONG_PROFILE_TYPE': 16})
+  section_094_receive(state, parsers, 1.0, 4375.5, status=(0, 100), proshort=ev4_094_5560_80)
+  assert state.ev4Section is not None and state.ev4Section['speed'] == 80
+
+  # 622 m before start: MapSource=2 + unconfirmed kind=7 must NOT activate section early.
+  state.totalDistance = 5749.9
+  receive(state, parsers, 2.0, [_hda_frame(packer, bus, 80, map_source=2), ev4_093_kind7_80])
+  ret = SimpleNamespace(speedLimit=80., vEgo=21.)
+  state._update_vehicle_navi_events(parsers[Bus.pt], ret, True, parsers[Bus.alt])
+  assert not ret.vehicleNaviSectionActive
+  assert not state.vehicleNaviSpeedZoneActive
+
+  # Start camera passage (-2.3 m): MapSource 2->1 syncs start and holds 80 kph section.
+  state.totalDistance = 6369.2
+  receive(state, parsers, 3.0, [_hda_frame(packer, bus, 80, map_source=1)])
+  ret = SimpleNamespace(speedLimit=80., vEgo=21.)
+  state._update_vehicle_navi_events(parsers[Bus.pt], ret, False, parsers[Bus.alt])
+  assert ret.vehicleNaviSectionActive
+  assert ret.vehicleNaviSpeed == 80
+
+  # Still inside section 1 km past start.
+  state.totalDistance = 7369.2
+  receive(state, parsers, 4.0, [_hda_frame(packer, bus, 80, map_source=1)])
+  ret = SimpleNamespace(speedLimit=80., vEgo=21.)
+  state._update_vehicle_navi_events(parsers[Bus.pt], ret, False, parsers[Bus.alt])
+  assert ret.vehicleNaviSectionActive
+  assert ret.vehicleNaviSpeed == 80
+
+  # Respects VehicleNaviSectionAvgControl == False suppression.
+  state.speedcamSectionAvgControl = False
+  ret = SimpleNamespace(speedLimit=80., vEgo=21.)
+  state._update_vehicle_navi_events(parsers[Bus.pt], ret, False, parsers[Bus.alt])
+  assert not ret.vehicleNaviSectionActive
 
 
 def _hda_lc_frame(packer, bus, limit_kph, map_source=1, link_class=1):

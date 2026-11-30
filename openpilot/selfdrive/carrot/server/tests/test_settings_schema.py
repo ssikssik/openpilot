@@ -99,6 +99,43 @@ def test_tesla_switches_have_a_dedicated_browser_group(settings):
   assert '{"TeslaAutoSpeedLimit", {PERSISTENT, BOOL, "0"}}' in PARAMS_KEYS_PATH.read_text(encoding="utf-8")
 
 
+@pytest.mark.asyncio
+async def test_legacy_sound_catalog_exposes_and_saves_zero(tmp_path, monkeypatch):
+  from openpilot.selfdrive.carrot.server.features import params as params_api, settings as settings_api
+  from openpilot.selfdrive.carrot.server.services import params as param_service, settings as settings_service
+
+  names = ("SoundVolumeAdjust", "SoundVolumeAdjustEngage")
+  path = tmp_path / "settings.json"
+  path.write_text(json.dumps({"params": [
+    {"name": name, "group": "Sound", "min": 5, "max": 200, "default": 100, "unit": 5} for name in names
+  ]}), encoding="utf-8")
+  monkeypatch.setattr(settings_service, "settings_cache", {**settings_service.settings_cache, "path": str(path), "data": None})
+  monkeypatch.setattr(settings_api, "settings_cache", settings_service.settings_cache)
+  monkeypatch.setattr(param_service, "HAS_PARAMS", False)
+  monkeypatch.setattr(param_service, "_mem_store", {})
+  monkeypatch.setattr(settings_api, "HAS_PARAMS", False)
+  monkeypatch.setattr(params_api, "append_param_change", lambda *args, **kwargs: None)
+  monkeypatch.setattr(params_api, "is_drive_engaged", lambda request: False)
+
+  catalog = json.loads((await settings_api.api_settings(None)).text)
+  assert [(p["name"], p["min"], p["max"], p["unit"]) for p in catalog["items_by_group"]["Sound"]] == [
+    (name, 0, 200, 5) for name in names
+  ]
+
+  class Request:
+    def __init__(self, name):
+      self.name = name
+
+    async def json(self):
+      return {"name": self.name, "value": 0}
+
+  for name in names:
+    response = await params_api.api_param_set(Request(name))
+    assert response.status == 200
+    assert json.loads(response.text)["value"] == 0
+    assert param_service._mem_store[name] == "0"
+
+
 @pytest.mark.parametrize("maximum", (3, 4))
 def test_gap_cycle_catalog_uses_vehicle_maximum_without_mutating_cache(settings, maximum):
   groups, by_name, groups_list = group_index(settings)
@@ -569,7 +606,21 @@ def test_vehicle_navi_curve_control_settings_present(settings):
     assert name in curve["params"]
   params_keys = PARAMS_KEYS_PATH.read_text(encoding="utf-8")
   for name in expected:
-    assert name in params_keys
+    # A clean textual merge can duplicate persistent keys when local and
+    # upstream implementations add the same feature in different positions.
+    assert params_keys.count('{"' + name + '",') == 1
+
+
+def test_vehicle_navi_atc_control_setting_present(settings, params):
+  by_name = {p["name"]: p for p in params}
+  atc = by_name["VehicleNaviAtcControl"]
+  assert (atc["control"], atc["min"], atc["max"], atc["default"]) == ("toggle", 0, 1, 0)
+  vnavi = next(category for category in settings["menu"] if category["id"] == "VNAVI")
+  tbt = next(group for group in vnavi["groups"] if group["id"] == "VNAVI_TBT")
+  assert "VehicleNaviAtcControl" in tbt["params"]
+  params_keys = PARAMS_KEYS_PATH.read_text(encoding="utf-8")
+  assert '{"VehicleNaviAtcControl", {PERSISTENT, BOOL, "0"}}' in params_keys
+  assert params_keys.count('{"VehicleNaviAtcControl",') == 1
 
 
 def test_vehicle_navi_atc_control_setting_present(settings, params):

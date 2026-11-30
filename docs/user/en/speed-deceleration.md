@@ -413,4 +413,4 @@ Automatic CAN diagnostic logs are generated only when currently received vehicle
 
 Shared CAN-FD handling checks message length and freshness for brake lamps, yaw rate, signed steering rate and front BSD. Stale BSD data cannot authorize right-turn lane-change assistance. Repeated build interruptions preserve the first cutoff; failed recovery or clock rollback uses the full recovery path.
 
-This carrot-dev branch retains its existing EV4 0x094/0x380 section fallback and curve/ramp/junction behavior. Conflicting upstream navigation changes are excluded.
+EV4 retains 0x094/0x380 section enforcement. Vehicles with 0x4DE use a valid 0x4DE position message first. Enable the section average-speed control setting to use that feature.
