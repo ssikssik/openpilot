@@ -1440,3 +1440,13 @@ def test_ev4_099_curve_segment_survives_gaps_and_expires_at_600s(monkeypatch):
   assert _step(cs, parsers, 45.0, [hda]).vehicleNaviCurveSpeed > 0
   # Expires after the 600s stream backstop
   assert _step(cs, parsers, 602.0, [hda]).vehicleNaviCurveSpeed == 0.0
+
+
+def test_carplay_tmap_0x42_decodes_slight_right_on_surface_roads_and_fork_on_highway():
+  vals = {"TBT_DISPLAY_TYPE": 0x42, "TBT_SIDE_STREET": 0xFFFF, "TBT_DISTANCE_TURN_POINT": 180, "TBT_SCALE": 0}
+  assert CarState._decode_vehicle_navi_tbt(vals, link_class=0)["turn_info"] == 2   # 3c8 s23/s25 surface road
+  assert CarState._decode_vehicle_navi_tbt(vals, link_class=1)["turn_info"] == 4   # highway
+  assert CarState._decode_vehicle_navi_tbt(vals, link_class=2)["turn_info"] == 4   # 3c7 s47 IC link
+  # Stock navi 0x42 keeps fork right (4) regardless of link_class.
+  stock_vals = {**vals, "TBT_SIDE_STREET": 0}
+  assert CarState._decode_vehicle_navi_tbt(stock_vals, link_class=0)["turn_info"] == 4
