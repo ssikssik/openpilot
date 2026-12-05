@@ -120,7 +120,17 @@ Ignoring `x0.01`, `x0.001`, `cm`, `km/h`, or `%` can make a value appear one hun
 
 ## Settings map
 
-The current `carrot_settings.json` contains **276 parameters**. The settings menu includes experimental low-speed SPAS steering assist, which defaults to off.
+The current `carrot_settings.json` contains **267 parameters**. This branch includes Joongyu Lab and ej menus in addition to the upstream menu groups:
+
+| Category | Count | Groups |
+|---|---:|---|
+| Driving control | 151 | Startup and auto, Tesla, buttons and presets, steering, speed and deceleration, cruise and following gap |
+| Vehicle and hardware | 20 | Hyundai/Kia, CAN FD/HDA, radar, driver monitoring, vehicle assistance, device hardware |
+| Display | 35 | Information, path, brightness/on-road view, external HUD |
+| System | 9 | Recording/power, network/map, sound, software |
+
+| Joongyu Lab | 36 | Branch-specific lamp and control settings |
+| ej | 16 | Branch-specific steering and braking settings |
 
 ## Driving control
 
@@ -176,8 +186,6 @@ Volkswagen's separate `SET` button sets current speed and `RES` restores the pre
 | Steering limits | `CustomSteerMax`, `CustomSteerDeltaUp`, `CustomSteerDeltaDown`, `CustomSteerDeltaUpLC`, `CustomSteerDeltaDownLC` | Maximum torque and torque-rate limits |
 | Wide Model Input | `ModelWideFov` | Experimental wide model field of view |
 
-`LatSuspendAngleDeg` can be set from 45° to 300° in Carrot Web. The default is 300°. The setting determines when automatic steering pauses during driver steering input.
-
 `ONNX Lane and BSD Detection` (`ShareData`) runs lane-type classification on the device. Camera BSD is separately controlled by `OnnxBsdEnabled` in the detail screen and defaults to off. When enabled, BSD alternates across configured sides whose model-estimated lane width is at least 2 m; speed and lane-change direction do not gate evaluation. The three-class model distinguishes a blind-spot threat from no nearby vehicle and a distant/rear vehicle. When camera BSD is off, its ONNX network is unloaded while lane classification continues; the visual service and camera subscription remain for lane detection and snapshots. Vehicle-provided BSD is unaffected. The detail screen keeps the feature toggle at the top and shows the BSD detection-area editor in a separate card directly below it, with only side selection, image refresh, point undo/reset, and area save in the primary view. The basic rectangular point picker at the image's upper left uses `1(L)` and `1(R)` labels; tapping empty space adds a point whenever none is selected. Zoom, viewport panning, and whole-area dragging are omitted so only the selected point moves. Two equal-width buttons directly below the four editing actions open the road- and wide-camera images in pop-up dialogs. Runtime state, confidence, performance, diagnostics, and six detail settings open from the lower-right **Expand/Collapse advanced settings** text and are collapsed by default. The editor retains one last camera frame and shows a dim default road example when no frame is available. An area can be saved only after receiving a real camera image in the current session. BSD defaults to off, and saved settings survive a service restart. The update includes OpenCV, prepared automatically during normal startup. When `ShareData` is enabled, the service starts after onroad initialization and model/CAN/Panda readiness have settled for 0.5 seconds. Engaging cruise is not required. It stops offroad and waits again at the next onroad start. See [conditions and detailed values](lane-change.md#sharedata--onnx-lane-and-bsd-detection).
 
 Even when lane mode is enabled through `UseLaneLineSpeed`, control temporarily switches to laneless if the model speed trajectory starts below 70% of measured vehicle speed or ends below 70% of its starting speed. Lane mode can resume after approximately one continuous second of acceptable speeds, provided the existing lane and speed conditions also pass.
@@ -212,19 +220,21 @@ Hyundai/Kia/Genesis angle-control vehicles use the former combined mode 3 as sta
 
 Force-sensor trends do not establish loss of hand contact or driver consent to handover. Existing `steeringPressed` and driver monitoring remain unchanged. Making this behavior standard does not establish the same steering feel on every vehicle.
 
-### Speed and deceleration — 23 settings
+### Speed and deceleration — 29 settings
 
 | Section | Parameters | Purpose |
 |---|---|---|
 | [Speed cameras](speed-deceleration.md#speed-camera) | `AutoNaviSpeedCtrlMode`, `AutoNaviSpeedCtrlEnd`, `AutoNaviRearCameraHoldDistance`, `AutoNaviSpeedDecelRate`, `AutoNaviSpeedSafetyFactor`, `AutoNaviCountDownMode`, `VehicleNaviCanControl`, `VehicleNaviSchoolZoneControl`, `VehicleNaviDecelCancel`(`VehicleNaviDecelCancelBox`, `VehicleNaviDecelCancelMobileZone`, `VehicleNaviDecelCancelBump`, `VehicleNaviDecelCancelUnknown`, `VehicleNaviDecelCancelEarlyWarning`), `VehicleNaviSectionAvgControl`, `VehicleSpeedCameraControlMode`, `VehicleSpeedCameraDistanceTime` | Event types, rear-camera post-pass hold, shared support for matching CAN formats, stock camera distance matching and virtual distance, EV4 camera/bump support and average-speed validation status, PV5 warning-confirmed camera retention/cancellation and section speed caps, deceleration start, and target speed |
 | [Road speed limit](speed-deceleration.md#road-speed-limit) | `AutoRoadSpeedLimitOffset`, `AutoRoadSpeedAdjust`, `AutoSpeedUptoRoadSpeedLimit` | Desired-speed adjustment from the road limit |
 | [Speed bumps](speed-deceleration.md#speed-bump) | `AutoNaviSpeedBumpTime`, `AutoNaviSpeedBumpSpeed`, `AutoNaviSpeedBumpEndDistance` | Completion time, crossing speed, and early-release distance |
-| [Curves and turns](speed-deceleration.md#curve-turn) | `AutoCurveSpeedFactor`, `AutoCurveSpeedLowerLimit`, `TurnSpeedControlMode`, `MapTurnSpeedFactor`, `ApplyModelSpeed` | Curve slowing from curvature and distance, prompt recovery after confirmed easing, and route-turn speed |
+| [Curves and turns](speed-deceleration.md#curve-turn) | `AutoCurveSpeedFactor`, `AutoCurveSpeedLowerLimit`, `TurnSpeedControlMode`, `MapTurnSpeedFactor`, `ApplyModelSpeed`, `VehicleNaviCurveControl`, `VehicleNaviCurveMppControl`, `VehicleNaviRampCurveControl`, `VehicleNaviCurveSpeedFactor`, `VehicleNaviCurveCtrlEnd`, `VehicleNaviJunctionAssist` | Curve slowing from curvature and distance, prompt recovery after confirmed easing, route-turn speed, and stock-navigation main-road curve, conditional exit-ramp, and junction assist |
 | [Traffic lights](speed-deceleration.md#traffic-light) | `TrafficLightDetectMode`, `TrafficStopDistanceAdjust` | Stop/go detection, stop-position adjustment, and automatic stopped-vehicle alignment |
 
 `AutoNaviSpeedCtrlMode` is `0` off, `1` fixed speed cameras, `2` cameras plus speed bumps, or `3` those events plus mobile-camera events.
 
 While external navigation is connected, deceleration, countdowns, and navigation speed displays use it exclusively. Stock navigation remains excluded even without an external guidance item and resumes according to its settings after disconnection or receive timeout is detected.
+
+Stock-navigation curve deceleration and junction acceleration assistance default to off, require supported navigation formats and valid path/road information, and yield to external navigation. See [Curves and turns](speed-deceleration.md#curve-turn) for the six settings and their conditions.
 
 `VehicleSpeedCameraControlMode=2` treats a new accelerator press after vehicle-received camera deceleration has actually begun as a request to ignore the current event. It keeps the highest speed reached while accelerating as the floor until the event ends; an accelerator held from before deceleration began does not start the override.
 
@@ -262,10 +272,6 @@ Deceleration preview operates independently of the response level. During active
 
 `StoppingAccel` is adjustable again: default `-50`, range `-100 to -50`, step `10`. The stored value is multiplied by 0.01, with the same bounds enforced by control. Original stop-entry and braking behavior and vehicle-specific soft hold are restored; changes apply within about one second. See [Stopping and restarting](cruise-gap.md#stop-resume).
 
-<a id="stop-go-assist"></a>
-
-`StopGoLongAssist` defaults to 0 (off). Level 1 adds earlier braking, stop-distance correction, and CAN-FD roll braking after an unconfirmed hold. Level 2 also assists low-speed departure behind a moving lead. Level 3 adds a softer final stop.
-
 `VEgoStopping` has a range of `10–100` and a default of `50`; `10` means `0.10 m/s`. Previously stored values below `10` are automatically raised to `10`, and control enforces the same minimum during driving.
 
 For Hyundai/Kia CANFD openpilot longitudinal control, aReqRaw and aReqValue become zero in the first StopReq frame, so this setting does not change transmitted acceleration while StopReq remains active. Automatic release/retry is removed.
@@ -288,8 +294,6 @@ These settings describe the car, harness, and device hardware configuration. Do 
 | Vehicle assistance | `MaxAngleFrames`, `SpeedFromPCM` | Steering-angle frames and stock-SCC speed control |
 | Device hardware | `CommaPedalEnabled`, `HardwareC3xLite` | Comma Pedal permission for vehicles without ACC, and C3X Lite hardware configuration |
 
-`CcncLaneTypeDetection` recognizes lane markings for cluster display on HDA1 camera-SCC vehicles at 5, 10 or 20 Hz. `Ioniq9ClusterTest` uses levels 2 and 3 to test dashed lanes on ccNC cars; 0/1 are off and reboot resets it to 0. Forced HDP icons remain removed.
-
 > [!CAUTION]
 > Incorrect `HyundaiCameraSCC`, `CanfdHDA2`, `EnableRadarTracks`, `CarrotRadarMode`, `CarrotRadarCutInSensitivity`, or `SpeedFromPCM` values can change vehicle identification, SCC, radar, or longitudinal behavior. Confirm the vehicle, model year, HDA generation, harness location, and whether stock ACC is retained.
 
@@ -304,8 +308,6 @@ Three physical CANCEL presses within three seconds save `DriverMonitoringEnabled
 See [Radar tracks and corner radar](radar.md) before changing radar modes.
 
 **Cluster CAN Direct Send** (`HyundaiCanfdClusterDirectTx`) compares the original direct-send method on Hyundai/Kia/Genesis CAN-FD CameraSCC vehicles with intermittent cluster warnings. It defaults to OFF for every vehicle; enable it manually on an affected vehicle. Reboot the device after changing it. Updated Panda firmware supporting this setting is required. Resolution of vehicle warnings has not been validated.
-
-The `CanfdHazardTest` trial requests hazards through SPAS2 when a camera 0x1EA frame is unavailable. Vehicle lamp response to the SPAS2 request remains unverified.
 
 With CAN-FD CameraSCC, openpilot longitudinal control and corner radar enabled, valid CAN, Drive, released brakes and speed above 10.8 km/h allow periodic requests to switch on stock SCC MAIN. This applies independently of AutoEngage and Carrot cruise engagement, and these requests stop once MAIN is on. SET and standstill-resume requests retain the existing Carrot cruise engagement requirement. With CAN-FD CameraSCC and openpilot longitudinal control, the OEM SCC MAIN state used for cluster display is tracked separately from Carrot engagement intent. Steering activation follows AutoEngage initialization and the existing driver-button settings.
 
@@ -349,7 +351,7 @@ With `CarrotVisionEnabled` on, the external HUD and web camera view can be used 
 |---|---|---|
 | Information | `ShowDebugUI`, `ShowTpms`, `ShowDateTime`, `ShowPathEnd`, `ShowDeviceState`, `ShowLaneInfo`, `ShowRadarInfo`, `ShowRouteInfo`, `ShowPlotMode` | Debug, tire, time, lane, radar, and route information |
 | Path | `ShowPathMode`, `ShowPathColor`, `ShowPathColorCruiseOff`, `ShowPathModeLane`, `ShowPathColorLane` | Path shape and color by driving state |
-| Brightness/on-road view | `ShowCustomBrightness`, `ScreenOn`, `MochiScreensaver`, `ShowModelView`, `ShowCameraWithCluster` | Brightness, C4 screen on/off, Mochi screensaver, camera/model composition, and the on-device camera while the external HUD is connected |
+| Brightness/on-road view | `ShowCustomBrightness`, `ScreenOn`, `ShowModelView`, `ShowCameraWithCluster` | Brightness, C4 screen on/off, camera/model composition, and the on-device camera while the external HUD is connected |
 | External HUD | `ClusterHud`, `ClusterHudBrightness`, `ClusterHudOrientation`, and related `ClusterHud*` settings | Supported TURZX HUD layout, live brightness, screen rotation, camera, radar, and encoder options |
 
 For RAV4 2022 with the ARS display stream, `ShowRadarInfo=3` on the standard device
@@ -374,8 +376,6 @@ Negative relative speed means the gap is closing; positive relative speed means 
 An APN label remaining in the `ShowRouteInfo` description refers to route-input state. It is not an indication that CarrotMan or CarrotLink is supported.
 
 `ShowCameraWithCluster=0` keeps the existing default: while the external HUD is connected, the on-device camera is hidden. Set it to `1` to show the on-device camera video.
-
-`MochiScreensaver` (Mochi Screensaver) is off by default and only affects the C4 screen. When enabled, press and hold the road view for 650 ms to show one of 13 animated expressions; tap the character to return. A short tap on the road view does not switch screens while the mode is enabled. Driving alerts take priority, and the external HUD is unchanged.
 
 `ShowModelView` (Driving Screen Layout) selects the C4 view: `0` camera + lanes/path, `1` camera only, `2` lanes/path on a black background, or `3` hide both. Lane/path graphics include lead-vehicle markers. It applies at every brightness setting, including automatic and 100%, with no additional wait after entering driving mode. Changes while driving appear within about five seconds without rebooting. Speed, alerts, and driver status stay visible; camera capture, driving decisions, and vehicle control are unchanged. This setting does not apply to C3/C3X. While an external HUD is connected, `ShowCameraWithCluster=0` hides both the on-device camera and lane/path graphics regardless of this choice.
 
@@ -512,7 +512,7 @@ A hold-start request without confirmed lamp activation expires after four second
 
 `AutoTurnControlRightLaneChange` under ATC details adds to modes 1 and 2 and triggers the physical right indicator before a TBT right turn or right fork, at 10km/h or above and within the configured distance, until turning starts. It requires the supported USB2CAN indicator setup, a right lane, fresh OEM BSD and right-front gaps of at least 5 m both now and after three seconds; existing manual/Bluetooth lane-change behavior is unchanged. The maximum setting is 2000m, with a 500m cap on local roads or when road information is unknown. See [lane changes](lane-change.md).
 
-Right ATC waiting rechecks valid dashed-line, space, BSD and traffic conditions and can start without torque (`LaneChangeNeedTorque=0`). Each next lane requires an observed previous crossing/completion and a fresh check; the lane-change announcement follows the actual start.
+Right ATC waiting rechecks valid ordinary/composite dashed-line, space, BSD and traffic conditions and can start without torque (`LaneChangeNeedTorque=0`). Each next lane requires an observed previous crossing/completion and a fresh check; the lane-change announcement follows the actual start.
 
 `ManualTurnIndicator` requests an indicator when driver steering and vehicle rotation agree. The wheel must reach 42 degrees and move at least 22 degrees from the start of steering. Detection resumes two seconds after the previous indication last renewed its hold, once both lamps have also been off for one continuous second. The setting defaults to off and can detect parking turns. [Manual turn conditions](lane-change.md)
 
@@ -538,45 +538,17 @@ Manual indication projects 0.3s of measured boundary approach, advancing the cen
 
 After confirmed turn entry, the TBT indicator ends its hold as the wheel returns within ±20 degrees while moving, without waiting for the remaining 30m. Pre-turn traffic-light waits remain held; see [lane changes](lane-change.md) for the entry conditions.
 
-The ATC right lane-change distance uses 0m for off and 50m steps up to 2,000m. The former ON setting migrates to 250m at restart.
+The ATC right lane-change distance uses 0m for off and 50m steps up to 500m. The former ON setting migrates to 250m at restart.
 
-## ej integration in carrot-dev
+## ej lane centering
 
-The ej menu interpolates lateral acceleration limits between low speed (at or below 80km/h) and high speed (at or above 120km/h). `LatAccelMaxLow` and `LatAccelMaxHigh` default to 45 and 30 (4.5 and 3.0m/s²); their displayed range is 20–60. `LatJerkMax` defaults to 50 (5.0m/s³), with a displayed range of 20–100. Saved limits apply immediately to target curvature; they do not change MDPS protection limits. The current EV4 steering angle limit is 175°.
+The minimum-distance clamp under `ej > Min-distance clamp` uses `ClampEnable` (default on), `ClampMinDistLane` (default 135cm), `ClampMinDistEdge` (default 115cm), `ClampSteerGain` (default 10 = 1.0x) and `ClampSteerAlert` (default on). When the path comes closer than these distances to a lane line or road edge, only the violation is pulled back; in laneless mode the same limits correct the steering curvature. It stays off during lane changes and while a blinker is on, and an alert can sound when it acts.
 
 `LatEntryLead` (curve entry lead) steers ahead by the target-curvature rate × the set time, only while the target curvature magnitude is growing. Units are 1/100 s, default 0 (off), range 0–50. It is zero in steady curve sections, on curve exits, and during lane changes, blinkers or driver steering; the lead never exceeds 35% of the current target curvature or 0.01 1/m. It only adds to the value passed to the angle controller and leaves the target curvature, lateral limits and logs unchanged. Based on EV4 entry logs (actual turning lagged the target by 0.26 s), start testing at 25–35. Not yet validated on the road.
-
-`ComfortBrake` defaults to 24 (2.4m/s²), with a range of 15–35. Lower values use a gentler braking reference. Safe mode applies a factor of 0.9; the running planner periodically rereads the value.
 
 `SmoothLeadStop` (smooth stop behind a lead, `ej > Braking`, default off) applies to K8 Hybrid and EV4 with openpilot longitudinal control. When radar confirms a stationary lead, it plans a deceleration curve that stops at the lead distance minus the stop distance and 0.35 m. The curve stays within 2.0 m/s² deceleration and 1.5 m/s³ jerk, lasts 0.45–8 s, and is only built at about 0.4–29 km/h (0.12–8 m/s). If the existing planner wants more than 0.25 m/s² stronger braking or a more urgent stop, the existing planner is kept.
 
 The lead must stay on the same radar track for at least 0.5 s with speed at most 0.25 m/s and acceleration at most 0.3 m/s², and no second lead may overlap within 2 m. It is not used during lane changes, signal-stop preparation, start hold, forward-collision warning or cut-in pre-deceleration, on grades above about 1.4°, outside D, at standstill, with brake or gas pressed, or when the stop distance is below 3.2 m. While active, the planned deceleration is sent directly without the PID, and the CAN-FD stop approach follows it instead of the existing -0.5 m/s² floor. The final stop request (StopReq) and hold behavior are unchanged. Without a radar lead it does nothing. This ej K8 feature is extended to EV4; physical EV4 driving has not been validated.
-
-`RobotFaceUI` replaces the normal view with a face reflecting vehicle state. `RobotFaceTest` selects live expressions at 0 and test expressions at 1–25. When face mode is disabled, a test clears after 10 seconds. Existing screen-off, touch-wake and alert-wake behavior remains effective in face mode. Safety alerts appear above the face.
-
-## Joongyu and Carrot synchronization (2026-11-19)
-
-Joongyu Lab moves to the beginning of the settings menu. `CanfdBvmReverse` defaults to off (0); 1 requests the left cluster blind-spot camera while reversing and 2 requests the right. It overrides existing blind-spot display tests while in Reverse. Actual vehicle acceptance remains unverified. Hazard test value 2 requests fast flashing.
-
-After unconfirmed SPAS restoration, the session returns to idle instead of remaining locked until restart. It does not automatically replay the previous request: a new request and healthy stock messages are required.
-
-The internal driving model changes to Cheddar. External Jetson/eGPU model selection and their existing runtime remain unchanged. Existing ej settings, robot face and screen-saver behavior are retained. Desktop checks do not establish physical driving performance.
-
-## Internal driving model selection
-
-Choose CD210 or Cheddar in the Carrot Web Tools model dialog. CD210 is the default. Park, turn ignition off and reboot comma to apply the saved choice; it does not immediately change a running model or the external Jetson/eGPU selection. First use requires compilation of the internal model. See [Driving model selection](carrot-web.md#driving-model-selection-carrot-dev) for the procedure.
-
-### Joongyu lamp and ccNC trials (carrot-dev)
-
-`CanfdBlinkerSpas2Only`: 0 keeps the existing path, 1 retains the parking ECU and sends SPAS2 only, 2 stops that ECU and sends SPAS2 only. Applies to Kick and command trials. `BlinkerStalkTest` replaces the separate stalk/high-beam trials: 1/2 hold left/right, 3/4 tap left/right, 5 requests high beam once, 6 requests a flash once on a value change. Vehicle response varies.
-
-Select `CanfdHazardTest` directly: 0 off, 1 held hazards, 2 fast flash, 3 one request (return to 0 before rearming), 4 alternate left/right every 0.4 seconds, 10–17 continuously try SPAS2 control values 0–7. Extra modes wait for camera 0x1EA classification and operate only without that frame; a short post-shot hold prevents immediate replacement. Some Tucson HDA1 cars flash rapidly even at 1. Default off; these are unverified lamp trials.
-
-`Ioniq9ClusterTest` is available to ccNC cars: 0/1 off, 2/3 dashed lane codes; resets to 0 on reboot. Forced HDP icons and activation/deactivation popups remain removed.
-
-`CanfdBlinkerSpas2Only` trials 3/4 keep the parking ECU and send SPAS2-only bursts for 0.35/0.45 seconds followed by 0.1 seconds off. These are Sorento HEV cruise-fault avoidance trials, not a verified cure. `CanfdHazardTest` 5 alternates SPAS2 values 2/1 every 0.35 seconds to imitate stock remote-parking hazards on cars without camera 0x1EA. Defaults and saved values are unchanged.
-
-`CanfdBlinkerMenuTest` 3/4 add the parking-active SPAS2 body only with a GV80 template; other cars behave like 1/2. `CanfdHazardTest` 5 starts with value 2 at session start and alternates 2/1 every 0.35 seconds. Restarting SPAS2 burst trials 3/4 still waits out the 0.1-second gap after the last transmission. Vehicle response is unverified; defaults and saved values remain unchanged.
 
 ### Lane centering correction
 
@@ -586,10 +558,6 @@ Select `CanfdHazardTest` directly: 0 off, 1 held hazards, 2 fast flash, 3 one re
 
 Centering now suppresses abrupt midpoint changes until geometry recovers. `ej > Lane Centering > LaneAvoidanceMode` supports K8 Hybrid and KIA EV4 as a trial: 0 off, default 1 log-only, 2 experimental laneless centering attenuation. Physical EV4 validation is incomplete; defaults and saved values are not automatically changed. See [scope and conditions](lane-centering.md).
 
-Selectable maxima are low-speed 120 (12.0m/s²), high-speed 80 (8.0m/s²), and lateral jerk 150 (15.0m/s³). Minimum 20, defaults 45/30/50 and stored values remain unchanged. The low-speed parameter read cap is 12.0m/s². These ranges do not establish vehicle capability; existing Hyundai command, angle and EPS limits still apply. Physical driving at higher settings is unvalidated.
+## Internal driving model selection
 
-An already confirmed manual turn may retain its peak for up to 0.3 seconds and 5 degrees of small unwind while same-direction driver effort and yaw continue through rearm. Existing waiting and cancellation gates remain. carrot-dev retains Joongyu SPAS admission; the carrot-wip 60-second unanswered-probe cache is not applied.
-
-`AutoTurnControlRightLaneChange` accepts up to 2,000m (2km), in 50m steps. The setting is used as-is only when fresh navigation data confirms a motorway or expressway; on other roads, or when road data is missing or stale, the smaller of the setting and 500m applies. Zero disables it; default zero, saved values and legacy migration remain unchanged. A wider range permits earlier condition checks, not unconditional lane changes. Existing driver, lane, BSD and front-target gates remain.
-
-`CanfdBlinkerMenuTest` supports 0=off, 1=left and 2=right. The GV80 parking-active body trials 3/4 have been removed. Updated Panda firmware is applied at the next normal startup; this does not establish physical lamp acceptance.
+Choose CD210 or Cheddar in the Carrot Web Tools model dialog. CD210 is the default. Park, turn ignition off and reboot comma to apply the saved choice; it does not immediately change a running model or the external Jetson/eGPU selection. First use requires compilation of the internal model. See [Driving model selection](carrot-web.md#driving-model-selection-carrot-dev) for the procedure.

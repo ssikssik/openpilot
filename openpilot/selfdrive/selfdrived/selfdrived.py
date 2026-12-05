@@ -170,9 +170,9 @@ class SelfdriveD:
 
     # some comma three with NVMe experience NVMe dropouts mid-drive that
     # cause loggerd to crash on write, so ignore it only on that platform
-    self.ignored_processes = set()
+    self.ignored_processes = {"turnshadowmodeld"}  # optional observer with no control publishers
     if HARDWARE.get_device_type() == 'tici' and os.path.exists('/dev/nvme0'):
-      self.ignored_processes = {'loggerd', }
+      self.ignored_processes.add('loggerd')
 
     # Determine startup event
     self.startup_event = EventName.startup #if build_metadata.openpilot.comma_remote and build_metadata.tested_channel else EventName.startupMaster
@@ -753,9 +753,11 @@ class SelfdriveD:
       if (meta.laneChangeState == LaneChangeState.laneChangeStarting and
           self.atc_lane_change_state_last in (LaneChangeState.off, LaneChangeState.preLaneChange) and
           self.sm.alive['carrotMan'] and self.sm.valid['carrotMan']):
-        direction = {LaneChangeDirection.left: 'left', LaneChangeDirection.right: 'right'}.get(meta.laneChangeDirection)
+        # Cereal enum readers compare equal to integer constants but hash by
+        # their string name, so integer-key dictionary lookup drops real cues.
+        direction = str(meta.laneChangeDirection)
         atc_type = self.sm['carrotMan'].atcType.removesuffix(' prepare')
-        if direction is not None and atc_type in (f'fork {direction}', f'atc {direction}', f'turn {direction}'):
+        if direction in ('left', 'right') and atc_type in (f'fork {direction}', f'atc {direction}', f'turn {direction}'):
           self.events.add(EventName.audioLaneChange)
       self.atc_lane_change_state_last = meta.laneChangeState
     if self.sm.alive['carrotMan']:
