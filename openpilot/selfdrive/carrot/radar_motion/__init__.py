@@ -4,13 +4,15 @@ from openpilot.selfdrive.carrot.radar_motion.controller import (
   CORNER_RADAR_MEASUREMENT_DELAY_S,
   DPathRadarController,
   DPathRadarOutput,
+  RADAR_MOTION_MAX_TIME_SKEW_S,
+  RadarLeadDynamics,
+  stationary_shadow_corner_supported,
+)
+from openpilot.selfdrive.carrot.radar_motion.lead_dynamics import (
   LEAD_ACCEL_DT_S,
   LEAD_ACCEL_FILTER_ALPHA,
   LEAD_ACCEL_FILTER_TAU_S,
   LEAD_ACCEL_TAU_S,
-  RADAR_MOTION_MAX_TIME_SKEW_S,
-  RadarLeadDynamics,
-  stationary_shadow_corner_supported,
 )
 from openpilot.selfdrive.carrot.radar_motion.lead_selection import (
   CUTIN_MAX_DREL_M,
@@ -60,6 +62,7 @@ from openpilot.selfdrive.carrot.radar_motion.predictor import (
   radar_target_velocity_in_ego_frame,
   radar_motion_cut_in_threshold,
   radar_motion_sensitivity,
+  turning_corner_path_entry_allowed,
   visible_motion_points,
 )
 from openpilot.selfdrive.carrot.radar_motion.primary import (
@@ -162,6 +165,7 @@ __all__ = (
   "radar_target_velocity_in_ego_frame",
   "radar_motion_cut_in_threshold",
   "radar_motion_sensitivity",
+  "turning_corner_path_entry_allowed",
   "select_dpath_lead_two",
   "select_dpath_primary_radar_points",
   "select_primary_radar_points",

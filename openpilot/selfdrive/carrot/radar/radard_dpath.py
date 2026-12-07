@@ -3,14 +3,19 @@
 
 from __future__ import annotations
 
-import math
+import time
 from typing import Any
 
 from openpilot.cereal import car, log, messaging
 from openpilot.common.params import Params
 from openpilot.common.realtime import Priority, config_realtime_process
+from openpilot.common.runtime_diagnostics import RuntimeDiagnostics
+from openpilot.selfdrive.carrot.radar_motion.native import BACKEND as MOTION_BACKEND
 from openpilot.common.swaglog import cloudlog
 from opendbc.car.hyundai.values import HyundaiExtFlags
+from openpilot.selfdrive.carrot.radar import effective_radar_track_mode
+from openpilot.selfdrive.carrot.radar_motion.coordinates import device_yaw_to_radar
+from openpilot.selfdrive.carrot.radar_motion.timing import front_radar_distance_delay_s
 from openpilot.selfdrive.carrot.radar_motion import (
   DPathRadarController,
 )
@@ -21,6 +26,7 @@ CORNER_RADAR_FLAGS = int(
   | HyundaiExtFlags.CORNER_RADAR_OBJECTS_180
   | HyundaiExtFlags.CORNER_RADAR_OBJECTS_430
 )
+PRODUCTION_CUT_IN_SENSITIVITY = 3
 EMPTY_LEAD = {
   "dRel": 0.0,
   "yRel": 0.0,
@@ -40,6 +46,8 @@ EMPTY_LEAD = {
   "radarTrackId": -1,
   "jLead": 0.0,
   "score": 0.0,
+  "cutOutTime": 0.0,
+  "cutOutConfidence": 0.0,
 }
 
 
@@ -55,6 +63,21 @@ def corner_radar_enabled(CP: car.CarParams, enable_corner_radar: int) -> bool:
   )
 
 
+def bosch_radar_tracks_active(CP: car.CarParams, enable_radar_tracks: int) -> bool:
+  """Cars whose liveTracks cadence comes from RadarInterface's frame counter.
+
+  This is the same condition that builds the Hyundai Bosch provider in
+  opendbc hyundai/radar_interface.py, so it selects exactly the configurations
+  whose liveTracks publication is gated on `self.frame % 5 == 0` inside
+  radarcan's exact 100 Hz card-batch stream instead of a radar CAN trigger.
+  """
+  return (
+    CP.brand == "hyundai"
+    and bool(int(CP.extFlags) & int(HyundaiExtFlags.BOSCH_RADAR))
+    and enable_radar_tracks > 0
+  )
+
+
 def _yaw_rate(live_pose: Any) -> float:
   angular_velocity = getattr(live_pose, "angularVelocityDevice", None)
   if (
@@ -64,7 +87,7 @@ def _yaw_rate(live_pose: Any) -> float:
     and bool(getattr(live_pose, "sensorsOK", False))
   ):
     value = float(getattr(angular_velocity, "z", 0.0))
-    return value if math.isfinite(value) else 0.0
+    return device_yaw_to_radar(value)
   return 0.0
 
 
@@ -80,25 +103,30 @@ class DPathRadarD:
 
   def __init__(self, CP: car.CarParams) -> None:
     params = Params()
+    enable_radar_tracks = effective_radar_track_mode(
+      CP.brand,
+      CP.radarUnavailable,
+      params.get_int("EnableRadarTracks"),
+    )
     self.controller = DPathRadarController(
       prefer_corner_radar=corner_radar_enabled(
         CP,
         params.get_int("EnableCornerRadar"),
       ),
-      enable_radar_tracks=params.get_int("EnableRadarTracks"),
-      cut_in_sensitivity=params.get_int(
-        "CarrotRadarCutInSensitivity",
-      ),
-      front_radar_measurement_delay_s=float(CP.radarDelay),
+      enable_radar_tracks=enable_radar_tracks,
+      cut_in_sensitivity=PRODUCTION_CUT_IN_SENSITIVITY,
+      front_radar_measurement_delay_s=front_radar_distance_delay_s(CP),
+      production_live_tracks=True,
     )
-    self.params = params
     self.radar_state = log.RadarState.new_message()
     self.radar_state_valid = False
 
   def update(self, sm: messaging.SubMaster, rr: car.RadarData) -> None:
     self.radar_state_valid = sm.all_checks()
-    # Reuse the builder like conventional radard. Reallocating every 20 Hz
-    # frame is measurable on device and does not change any published field.
+    # Cap'n Proto arenas cannot reclaim replaced lists/structs. Keeping this
+    # builder across frames retains old allocations for the whole drive, even
+    # though publish() copies only the currently reachable data.
+    self.radar_state = log.RadarState.new_message()
     self.radar_state.mdMonoTime = sm.logMonoTime["modelV2"]
     self.radar_state.carStateMonoTime = sm.logMonoTime["carState"]
     self.radar_state.radarErrors = rr.errors
@@ -117,9 +145,6 @@ class DPathRadarD:
       model=sm["modelV2"],
       yaw_rate_rad_s=_yaw_rate(sm["livePose"]),
       radar_to_model_time_s=model_time_s - radar_time_s,
-      radar_reaction_factor=(
-        self.params.get_float("RadarReactionFactor") * 0.01
-      ),
     )
     self.radar_state.leadOne = output.lead_one or empty_lead()
     self.radar_state.leadTwo = output.lead_two or empty_lead()
@@ -150,20 +175,38 @@ def main() -> None:
   )
   cloudlog.info("dPath radard got CarParams")
 
+  # Hyundai Bosch publishes liveTracks on RadarInterface's 20 Hz frame counter,
+  # driven by card's exact batches and independent of modelV2. A conflated read
+  # once per modelV2 wake therefore aliases 2:1 whenever the two 20 Hz clocks
+  # drift onto the same boundary, and the conflated queue discards the second
+  # record. Waking on liveTracks as well keeps the observed cadence equal to the
+  # publication cadence.
+  # Its 11.2 Hz lower bound is unchanged, and every other car keeps the single poll.
+  poll: str | list[str] = "modelV2"
+  if bosch_radar_tracks_active(CP, effective_radar_track_mode(
+      CP.brand, CP.radarUnavailable, Params().get_int("EnableRadarTracks"))):
+    poll = ["modelV2", "liveTracks"]
+
   sm = messaging.SubMaster(
     ["modelV2", "carState", "liveTracks", "livePose"],
-    poll="modelV2",
+    poll=poll,
     ignore_alive=["livePose"],
     ignore_valid=["livePose"],
   )
   pm = messaging.PubMaster(["radarState"])
   radar = DPathRadarD(CP)
+  diagnostics = RuntimeDiagnostics('radard', cloudlog.event)
 
   while True:
     sm.update()
     if sm.updated["modelV2"]:
+      start, cpu_start = time.monotonic(), time.thread_time()
       radar.update(sm, sm["liveTracks"])
       radar.publish(pm)
+      diagnostics.record(context={'motion_backend': MOTION_BACKEND}, work_ms=(time.monotonic() - start) * 1000,
+                         thread_cpu_ms=(time.thread_time() - cpu_start) * 1000,
+                         model_age_ms=(start - sm.logMonoTime['modelV2'] * 1e-9) * 1000,
+                         tracks_age_ms=(start - sm.logMonoTime['liveTracks'] * 1e-9) * 1000)
 
 
 if __name__ == "__main__":

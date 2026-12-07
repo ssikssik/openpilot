@@ -1,6 +1,10 @@
 import math
 import colorsys
+import time
 import numpy as np
+
+from openpilot.selfdrive.ui.onroad.path_geometry import project_path, sample_path
+from openpilot.selfdrive.ui.render_diagnostics import RenderDiagnostics
 import pyray as rl
 from openpilot.cereal import messaging, car, log
 from dataclasses import dataclass, field
@@ -8,10 +12,18 @@ from openpilot.common.filter_simple import FirstOrderFilter
 from openpilot.common.params import Params
 from openpilot.selfdrive.locationd.calibrationd import HEIGHT_INIT
 from openpilot.selfdrive.ui.ui_state import ui_state
+from openpilot.selfdrive.ui.radar_display import select_radar_display_points
+from openpilot.selfdrive.ui.vision_status import blindspot_source_packet, blindspot_sources
+from openpilot.selfdrive.ui.road_markings import (
+  LANE_DASH_LENGTH_M as LANE_DASH_LENGTH_M, LANE_DASH_GAP_M as LANE_DASH_GAP_M,
+  lane_dash_segments, project_lane_segments, project_blindspot_barrier, blindspot_barrier_quads,
+)
 from openpilot.system.ui.lib.application import gui_app, FontWeight
 from openpilot.system.ui.lib.text_draw import draw_text_ui_style
 from openpilot.system.ui.lib.shader_polygon import draw_polygon, draw_polygon_solid, Gradient
+from openpilot.system.ui.lib import native_draw, native_geometry, native_text
 from openpilot.system.ui.widgets import Widget
+from openpilot.system.ui.lib.overlay_cache import OverlayLayer, DisplayClock
 
 CLIP_MARGIN = 500
 MIN_DRAW_DISTANCE = 10.0
@@ -61,9 +73,16 @@ class RadarLeadInfo:
   has_future_point: bool = False
 
 
+
+
 class ModelRenderer(Widget):
   def __init__(self):
     super().__init__()
+    self._overlay = OverlayLayer(0)
+    self._overlay_state = None
+    self._display_clock = DisplayClock()
+    self._model_frame = -1
+    self._params_frame = -1
     self._longitudinal_control = False
     self._experimental_mode = False
     self._blend_filter = FirstOrderFilter(1.0, 0.25, 1 / gui_app.target_fps)
@@ -98,12 +117,19 @@ class ModelRenderer(Widget):
 
     self._font_display: rl.Font = gui_app.font(FontWeight.DISPLAY)
     self._init_carrot()
+    self._render_diagnostics = RenderDiagnostics('uiModel')
 
   def set_transform(self, transform: np.ndarray):
     self._car_space_transform = transform.astype(np.float32)
     self._transform_dirty = True
 
   def _render(self, rect: rl.Rectangle):
+    state = self._overlay_state
+    self._overlay.draw(rect, self._paint, state.key if state else None,
+                       enabled=state is not None and state.enabled, urgent=state is not None and state.urgent)
+
+  def _paint(self, rect: rl.Rectangle):
+    self._display_clock.tick()
     sm = ui_state.sm
 
     # Check if data is up-to-date
@@ -122,11 +148,13 @@ class ModelRenderer(Widget):
     live_calib = sm['liveCalibration']
     self._path_offset_z = live_calib.height[0] if live_calib.height else HEIGHT_INIT[0]
 
-    if sm.updated['carParams']:
+    if sm.recv_frame['carParams'] != self._params_frame:
+      self._params_frame = sm.recv_frame['carParams']
       self._longitudinal_control = sm['carParams'].openpilotLongitudinalControl
 
     model = sm['modelV2']
-    if sm.updated['modelV2']:
+    if sm.recv_frame['modelV2'] != self._model_frame:
+      self._model_frame = sm.recv_frame['modelV2']
       self._update_raw_points(model)
 
     if self._path.raw_points.shape[0] == 0:
@@ -143,12 +171,20 @@ class ModelRenderer(Widget):
     # self._draw_path(sm)
     # self._draw_lead_indicator()
     self._draw_carrot_overlays(sm)
+    from openpilot.selfdrive.ui.stop_object import draw_stop_object
+    draw_stop_object(self, sm, started_frame=ui_state.started_frame)
 
   def _draw_carrot_overlays(self, sm) -> None:
-    self._draw_path_carrot(sm)
-    self._draw_lane_lines_carrot(sm)
-    self._draw_blind_spot_carrot(sm)
-    self._draw_radar_info_carrot(sm)
+    timing = self._render_diagnostics
+    timing.start()
+    timing.call('path', self._draw_path_carrot, sm)
+    timing.call('lanes', self._draw_lane_lines_carrot, sm)
+    timing.call('blindspot', self._draw_blind_spot_carrot, sm)
+    timing.call('radar', self._draw_radar_info_carrot, sm)
+    timing.values['native_draw'] = float(native_draw.active())
+    timing.values['native_geometry'] = float(native_geometry.active())
+    timing.values['native_text'] = float(native_text.active())
+    timing.finish()
 
   def _update_raw_points(self, model):
     """Update raw 3D points from model data"""
@@ -354,81 +390,8 @@ class ModelRenderer(Widget):
     return (x, y)
 
   def _map_line_to_polygon(self, line: np.ndarray, y_off: float, z_off: float, max_idx: int, max_distance: float, allow_invert: bool = True, y_shift: float = 0.0, start_idx: int = 0) -> np.ndarray:
-    """Convert 3D line to 2D polygon for rendering."""
-    if line.shape[0] == 0:
-      return np.empty((0, 2), dtype=np.float32)
-
-    # Slice points and filter non-negative x-coordinates
-    points = line[start_idx:max_idx + 1]
-
-    # Interpolate around max_idx so path end is smooth (max_distance is always >= p0.x)
-    if 0 < max_idx < line.shape[0] - 1:
-      p0 = line[max_idx]
-      p1 = line[max_idx + 1]
-      x0, x1 = p0[0], p1[0]
-      interp_y = np.interp(max_distance, [x0, x1], [p0[1], p1[1]])
-      interp_z = np.interp(max_distance, [x0, x1], [p0[2], p1[2]])
-      interp_point = np.array([max_distance, interp_y, interp_z], dtype=points.dtype)
-      points = np.concatenate((points, interp_point[None, :]), axis=0)
-
-    points = points[points[:, 0] >= 0]
-    if points.shape[0] == 0:
-      return np.empty((0, 2), dtype=np.float32)
-
-    N = points.shape[0]
-    # Generate left and right 3D points in one array using broadcasting
-    offsets = np.array([[0, -y_off + y_shift, z_off], [0, y_off + y_shift, z_off]], dtype=np.float32)
-    points_3d = points[None, :, :] + offsets[:, None, :]  # Shape: 2xNx3
-    points_3d = points_3d.reshape(2 * N, 3)  # Shape: (2*N)x3
-
-    # Transform all points to projected space in one operation
-    proj = self._car_space_transform @ points_3d.T  # Shape: 3x(2*N)
-    proj = proj.reshape(3, 2, N)
-    left_proj = proj[:, 0, :]
-    right_proj = proj[:, 1, :]
-
-    # Filter points where z is sufficiently large
-    valid_proj = (np.abs(left_proj[2]) >= 1e-6) & (np.abs(right_proj[2]) >= 1e-6)
-    if not np.any(valid_proj):
-      return np.empty((0, 2), dtype=np.float32)
-
-    # Compute screen coordinates
-    left_screen = left_proj[:2, valid_proj] / left_proj[2, valid_proj][None, :]
-    right_screen = right_proj[:2, valid_proj] / right_proj[2, valid_proj][None, :]
-
-    # Define clip region bounds
-    clip = self._clip_region
-    x_min, x_max = clip.x, clip.x + clip.width
-    y_min, y_max = clip.y, clip.y + clip.height
-
-    # Filter points within clip region
-    left_in_clip = (
-      (left_screen[0] >= x_min) & (left_screen[0] <= x_max) &
-      (left_screen[1] >= y_min) & (left_screen[1] <= y_max)
-    )
-    right_in_clip = (
-      (right_screen[0] >= x_min) & (right_screen[0] <= x_max) &
-      (right_screen[1] >= y_min) & (right_screen[1] <= y_max)
-    )
-    both_in_clip = left_in_clip & right_in_clip
-
-    if not np.any(both_in_clip):
-      return np.empty((0, 2), dtype=np.float32)
-
-    # Select valid and clipped points
-    left_screen = left_screen[:, both_in_clip]
-    right_screen = right_screen[:, both_in_clip]
-
-    # Handle Y-coordinate inversion on hills
-    if not allow_invert and left_screen.shape[1] > 1:
-      y = left_screen[1, :]  # y-coordinates
-      keep = y == np.minimum.accumulate(y)
-      if not np.any(keep):
-        return np.empty((0, 2), dtype=np.float32)
-      left_screen = left_screen[:, keep]
-      right_screen = right_screen[:, keep]
-
-    return np.vstack((left_screen.T, right_screen[:, ::-1].T)).astype(np.float32)
+    return native_geometry.project_ribbon(line, y_off, z_off, max_idx, self._car_space_transform,
+                                          self._clip_region, allow_invert, max_distance, y_shift, start_idx)
 
   @staticmethod
   def _hsla_to_color(h, s, l, a):
@@ -477,6 +440,7 @@ class ModelRenderer(Widget):
     self._carrot_tire_trajectory = 0
 
     self._carrot_path_draw_seq = 0.0
+    self._carrot_path_draw_seq2 = -1
     self._carrot_pos_t = 0.0
 
     self._carrot_path_x = 0
@@ -550,6 +514,8 @@ class ModelRenderer(Widget):
 
   def _draw_polygon_outline_carrot(self, points: np.ndarray, color: rl.Color, thickness: float):
     if points.shape[0] < 2:
+      return
+    if native_draw.try_outline(rl, points, color, thickness):
       return
     for i in range(points.shape[0] - 1):
       rl.draw_line_ex(
@@ -797,15 +763,16 @@ class ModelRenderer(Widget):
       path_x = float(np.clip(path_x, 350.0, self._rect.width - 350.0))
       path_y = float(np.clip(path_y, 200.0, self._rect.height - 80.0))
 
-      self._carrot_path_fx = self._carrot_path_fx * self._carrot_path_alpha + path_x * (1.0 - self._carrot_path_alpha)
-      self._carrot_path_fy = self._carrot_path_fy * self._carrot_path_alpha + path_y * (1.0 - self._carrot_path_alpha)
+      alpha = self._display_clock.retention(self._carrot_path_alpha)
+      self._carrot_path_fx = self._carrot_path_fx * alpha + path_x * (1.0 - alpha)
+      self._carrot_path_fy = self._carrot_path_fy * alpha + path_y * (1.0 - alpha)
 
       if path_width < 120.0:
         path_width = 120.0
       elif path_width > 800.0:
         path_width = 800.0
 
-      self._carrot_path_fwidth = self._carrot_path_fwidth * self._carrot_path_alpha + path_width * (1.0 - self._carrot_path_alpha)
+      self._carrot_path_fwidth = self._carrot_path_fwidth * alpha + path_width * (1.0 - alpha)
       self._carrot_path_x = int(self._carrot_path_fx)
       self._carrot_path_y = int(self._carrot_path_fy)
       self._carrot_path_width_px = int(self._carrot_path_fwidth)
@@ -827,9 +794,10 @@ class ModelRenderer(Widget):
 
       if lead_two_left is not None and lead_two_right is not None:
         if self._carrot_lead_two_status > 0:
-          self._carrot_lead_two_xl = self._carrot_lead_two_xl * 0.8 + lead_two_left[0] * 0.2
-          self._carrot_lead_two_xr = self._carrot_lead_two_xr * 0.8 + lead_two_right[0] * 0.2
-          self._carrot_lead_two_y = self._carrot_lead_two_y * 0.8 + lead_two_left[1] * 0.2
+          retain = self._display_clock.retention(0.8)
+          self._carrot_lead_two_xl = self._carrot_lead_two_xl * retain + lead_two_left[0] * (1.0 - retain)
+          self._carrot_lead_two_xr = self._carrot_lead_two_xr * retain + lead_two_right[0] * (1.0 - retain)
+          self._carrot_lead_two_y = self._carrot_lead_two_y * retain + lead_two_left[1] * (1.0 - retain)
         else:
           self._carrot_lead_two_xl = lead_two_left[0]
           self._carrot_lead_two_xr = lead_two_right[0]
@@ -860,6 +828,8 @@ class ModelRenderer(Widget):
             draw_text_ui_style("Signal slowing", x, disp_y, 50, rl.Color(255, 255, 255, 255), align="center", y_offset=0.0)
         elif self._carrot_x_state == 4:
           draw_text_ui_style("E2E주행중", x, disp_y, 50, rl.Color(255, 255, 255, 255), align="center", y_offset=0.0)
+        elif self._carrot_x_state == 6:
+          draw_text_ui_style("신호 감속 준비", x, disp_y, 50, rl.Color(255, 190, 80, 255), align="center", y_offset=0.0)
         elif self._carrot_x_state in (0, 1, 2):
           draw_dist = True
       else:
@@ -878,9 +848,7 @@ class ModelRenderer(Widget):
           self._draw_text_box_carrot(x + w, disp_y, dist_text, 40, rl.Color(0, 0, 255, 255))
           draw_text_ui_style(dist_text, x + w, disp_y, 40, text_color, align="center", y_offset=0.0)
 
-    if self._carrot_tf_distance > 0.0 and self._carrot_tf_left is not None and self._carrot_tf_right is not None:
-      self._draw_line_segment_carrot(self._carrot_tf_left, self._carrot_tf_right, rl.Color(255, 255, 255, 255), 3.0)
-      draw_text_ui_style(f"{self._carrot_tf_distance:.1f}({self._carrot_t_follow:.2f})", int(self._carrot_tf_right[0]), int(self._carrot_tf_right[1]), 25, rl.Color(255, 255, 255, 255), align="center", y_offset=0.0)
+    self._draw_tf_marker_carrot()
 
     if self._carrot_lead_status:
       rcolor = rl.Color(255, 0, 0, 255) if self._carrot_radar_track_id < 1 else rl.Color(255, 175, 3, 255)
@@ -909,6 +877,12 @@ class ModelRenderer(Widget):
         3.0,
       )
 
+
+  def _draw_tf_marker_carrot(self):
+    if self._carrot_tf_distance > 0.0 and self._carrot_tf_left is not None and self._carrot_tf_right is not None:
+      self._draw_line_segment_carrot(self._carrot_tf_left, self._carrot_tf_right, rl.Color(255, 255, 255, 255), 3.0)
+      draw_text_ui_style(f"{self._carrot_tf_distance:.0f} m", int(self._carrot_tf_right[0]) + 10, int(self._carrot_tf_right[1]),
+                         25, rl.Color(255, 255, 255, 255), align="left", y_offset=0.0)
 
   def _draw_lane_lines_carrot(self, sm):
     if self._carrot_show_lane_info < 1:
@@ -942,14 +916,26 @@ class ModelRenderer(Widget):
       # zero. They cannot affect the framebuffer, so avoid both the projection
       # work and the draw call while preserving the > 0.3 visibility threshold.
       if not lane_line_visible[i]:
-        lane_vertices.append(empty_vertices)
+        lane_vertices.append([])
         continue
 
+      lane_code = left_lane_line if i == 1 else right_lane_line if i == 2 else None
       line_width = 0.025
       if i == 1 and left_lane_line >= 20:
         line_width = 0.05
-      pts = self._map_line_to_polygon(lane_line.raw_points, line_width, 0.0, max_idx, max_distance)
-      lane_vertices.append(pts)
+      # Negative means the vehicle has no lane-type classification. Keep the
+      # high-confidence model geometry visible and use the legacy solid style.
+      is_dashed = lane_code is not None and lane_code >= 0 and lane_code % 10 == 0
+      if is_dashed:
+        projected_segments = project_lane_segments(
+          lane_dash_segments(lane_line.raw_points, max_distance), line_width, self._car_space_transform, self._clip_region,
+        )
+      else:
+        pts = self._map_line_to_polygon(
+          lane_line.raw_points, line_width, 0.0, max_idx, max_distance,
+        )
+        projected_segments = [pts] if pts.size != 0 else []
+      lane_vertices.append(projected_segments)
 
       if i == 1 and draw_double_left:
         lane_vertices_double = self._map_line_to_polygon(
@@ -963,7 +949,7 @@ class ModelRenderer(Widget):
         )
 
     for i in range(4):
-      if lane_vertices[i].size == 0:
+      if not lane_vertices[i]:
         continue
       alpha = 220
       stroke = 0.0
@@ -975,9 +961,10 @@ class ModelRenderer(Widget):
       else:
         color = rl.Color(255, 255, 255, alpha)
 
-      draw_polygon_solid(lane_vertices[i], color)
-      if stroke > 0.0:
-        self._draw_polygon_outline_carrot(lane_vertices[i], color, stroke)
+      for lane_segment_vertices in lane_vertices[i]:
+        draw_polygon_solid(lane_segment_vertices, color)
+        if stroke > 0.0:
+          self._draw_polygon_outline_carrot(lane_segment_vertices, color, stroke)
 
       if i == 1 and draw_double_left and lane_vertices_double.size != 0:
         draw_polygon_solid(lane_vertices_double, color)
@@ -1000,65 +987,8 @@ class ModelRenderer(Widget):
 
 
   def _build_blind_spot_barrier_carrot(self, model_position: np.ndarray, y_shift: float) -> np.ndarray:
-    max_idx_barrier = self._get_path_length_idx(model_position[:, 0], 40.0)
-    points = model_position[:max_idx_barrier + 1]
-    points = points[points[:, 0] >= 0]
-    if points.shape[0] == 0:
-      return np.empty((0, 2), dtype=np.float32)
-
-    # Project the upper/lower barrier edges together. This preserves the old
-    # point and clipping rules without two Python projection calls per point.
-    offsets = np.array(
-      [[0.0, y_shift, 1.15], [0.0, y_shift, 0.6]],
-      dtype=np.float32,
-    )
-    points_3d = points[None, :, :] + offsets[:, None, :]
-    # Keep the former three-term float32 dot-product order while applying the
-    # projection to both edges and all model points at once.
-    transform = self._car_space_transform
-    projected = (
-      transform[:, 0, None, None] * points_3d[None, :, :, 0] +
-      transform[:, 1, None, None] * points_3d[None, :, :, 1] +
-      transform[:, 2, None, None] * points_3d[None, :, :, 2]
-    )
-    upper_projected = projected[:, 0, :]
-    lower_projected = projected[:, 1, :]
-
-    valid_depth = (np.abs(upper_projected[2]) >= 1e-6) & (np.abs(lower_projected[2]) >= 1e-6)
-    if not np.any(valid_depth):
-      return np.empty((0, 2), dtype=np.float32)
-
-    upper_screen = upper_projected[:2, valid_depth] / upper_projected[2, valid_depth][None, :]
-    lower_screen = lower_projected[:2, valid_depth] / lower_projected[2, valid_depth][None, :]
-
-    clip = self._clip_region
-    x_min, x_max = clip.x, clip.x + clip.width
-    y_min, y_max = clip.y, clip.y + clip.height
-    upper_in_clip = (
-      (upper_screen[0] >= x_min) & (upper_screen[0] <= x_max) &
-      (upper_screen[1] >= y_min) & (upper_screen[1] <= y_max)
-    )
-    lower_in_clip = (
-      (lower_screen[0] >= x_min) & (lower_screen[0] <= x_max) &
-      (lower_screen[1] >= y_min) & (lower_screen[1] <= y_max)
-    )
-    both_in_clip = upper_in_clip & lower_in_clip
-    if not np.any(both_in_clip):
-      return np.empty((0, 2), dtype=np.float32)
-
-    upper_screen = upper_screen[:, both_in_clip]
-    lower_screen = lower_screen[:, both_in_clip]
-
-    # Match the old hill/inversion filter: keep a point only when its upper
-    # screen Y does not increase relative to the last accepted point.
-    if upper_screen.shape[1] > 1:
-      keep = upper_screen[1] == np.minimum.accumulate(upper_screen[1])
-      upper_screen = upper_screen[:, keep]
-      lower_screen = lower_screen[:, keep]
-
-    if upper_screen.shape[1] == 0:
-      return np.empty((0, 2), dtype=np.float32)
-    return np.vstack((upper_screen.T, lower_screen[:, ::-1].T)).astype(np.float32)
+    max_idx = self._get_path_length_idx(model_position[:, 0], 40.0)
+    return project_blindspot_barrier(model_position[:max_idx + 1], y_shift, self._car_space_transform, self._clip_region)
 
 
   def _update_blind_spot_barriers_carrot(self, sm, update_left: bool = True, update_right: bool = True):
@@ -1079,33 +1009,7 @@ class ModelRenderer(Widget):
       self._carrot_lane_barrier_vertices[1] = self._build_blind_spot_barrier_carrot(model_position, 1.7)
 
   def _draw_blind_spot_segments_carrot(self, points: np.ndarray, color: rl.Color):
-    if points.size == 0:
-      return
-
-    count = points.shape[0]
-    half = count // 2
-    if half < 3:
-      return
-
-    starts = np.arange(0, half - 2, 2)
-    if starts.size == 0:
-      return
-
-    quads = np.stack(
-      (
-        points[starts],
-        points[starts + 1],
-        points[count - starts - 3],
-        points[count - starts - 2],
-      ),
-      axis=1,
-    )
-    centers = np.mean(quads, axis=1, keepdims=True)
-    angles = np.arctan2(quads[:, :, 1] - centers[:, :, 1], quads[:, :, 0] - centers[:, :, 0])
-    order = np.argsort(angles, axis=1)
-    ordered_quads = np.take_along_axis(quads, order[:, :, None], axis=1)
-
-    for quad in ordered_quads:
+    for quad in blindspot_barrier_quads(points):
       self._draw_polygon_points_carrot(quad, color, False, 10)
 
 
@@ -1132,22 +1036,28 @@ class ModelRenderer(Widget):
 
 
   def _draw_blind_spot_carrot(self, sm) -> None:
-    input_services = ("modelV2", "carState", "radarState")
+    input_services = ("modelV2", "carState")
     if not all(sm.valid[service] for service in input_services):
       return
 
     car_state = sm['carState']
-    radar_state = sm['radarState']
     meta = sm['modelV2'].meta
-
-    left_blindspot, right_blindspot, left_assist, right_assist = self._blind_spot_draw_state_carrot(
-      car_state, radar_state, meta,
-    )
+    if sm.valid["radarState"]:
+      left_blindspot, right_blindspot, left_assist, right_assist = self._blind_spot_draw_state_carrot(
+        car_state, sm["radarState"], meta,
+      )
+    else:
+      left_blindspot = bool(car_state.leftBlindspot)
+      right_blindspot = bool(car_state.rightBlindspot)
+      left_assist = right_assist = False
     if not (left_blindspot or right_blindspot or left_assist or right_assist):
       return
 
-    warn_color = rl.Color(255, 215, 0, 150)
+    oem_color = rl.Color(255, 215, 0, 150)
+    vision_color = rl.Color(64, 156, 255, 165)
+    combined_color = rl.Color(255, 128, 128, 190)
     assist_color = rl.Color(0, 204, 0, 150)
+    source_packet = blindspot_source_packet(sm, time.monotonic_ns())
     self._update_blind_spot_barriers_carrot(
       sm,
       update_left=left_blindspot or left_assist,
@@ -1155,12 +1065,16 @@ class ModelRenderer(Widget):
     )
 
     if left_blindspot:
-      self._draw_blind_spot_segments_carrot(self._carrot_lane_barrier_vertices[0], warn_color)
+      left_oem, left_vision = blindspot_sources(car_state, "left", source_packet)
+      color = combined_color if left_oem and left_vision else vision_color if left_vision else oem_color
+      self._draw_blind_spot_segments_carrot(self._carrot_lane_barrier_vertices[0], color)
     elif left_assist:
       self._draw_blind_spot_segments_carrot(self._carrot_lane_barrier_vertices[0], assist_color)
 
     if right_blindspot:
-      self._draw_blind_spot_segments_carrot(self._carrot_lane_barrier_vertices[1], warn_color)
+      right_oem, right_vision = blindspot_sources(car_state, "right", source_packet)
+      color = combined_color if right_oem and right_vision else vision_color if right_vision else oem_color
+      self._draw_blind_spot_segments_carrot(self._carrot_lane_barrier_vertices[1], color)
     elif right_assist:
       self._draw_blind_spot_segments_carrot(self._carrot_lane_barrier_vertices[1], assist_color)
 
@@ -1180,7 +1094,11 @@ class ModelRenderer(Widget):
     lane_x = np.array(lane_line.x, dtype=np.float32)
     lane_z = np.array(lane_line.z, dtype=np.float32)
 
-    for lead_group in (radar_state.leadsLeft, radar_state.leadsRight, radar_state.leadsCenter):
+    display_points = select_radar_display_points(sm, self._carrot_show_radar_info, started_frame=ui_state.started_frame)
+    # 표시전용 배열은 제어 그룹을 대체한다. 오류/빈 상태에서는 예전 점을 남기지 않는다.
+    lead_groups = ((display_points,) if display_points is not None else
+                   (radar_state.leadsLeft, radar_state.leadsRight, radar_state.leadsCenter))
+    for lead_group in lead_groups:
       for lead in lead_group:
         d_rel = float(lead.dRel)
         if d_rel <= 2.5:
@@ -1236,92 +1154,24 @@ class ModelRenderer(Widget):
 
 
   def _build_path_polygon_update_line_data2_carrot(self, line: np.ndarray, width_apply: float, z_off_start: float, z_off_end: float, max_idx: int, allow_invert: bool = True) -> np.ndarray:
-    left_points = []
-    right_points = []
-
-    for i in range(0, max_idx + 1):
-      if line[i, 0] < 0:
-        continue
-      z_off = self._carrot_interp(float(line[i, 0]), [0.0, 100.0], [z_off_start, z_off_end])
-      y_off = self._carrot_interp(z_off, [-3.0, 0.0, 3.0], [1.5, 0.5, 1.5]) * width_apply
-
-      left = self._map_to_screen(line[i, 0], line[i, 1] - y_off, line[i, 2] + z_off)
-      right = self._map_to_screen(line[i, 0], line[i, 1] + y_off, line[i, 2] + z_off)
-      if left is not None and right is not None:
-        if not allow_invert and len(left_points) > 0 and left[1] > left_points[-1][1]:
-          continue
-        left_points.append(left)
-        right_points.insert(0, right)
-
-    if len(left_points) == 0:
-      return np.empty((0, 2), dtype=np.float32)
-    return np.array(left_points + right_points, dtype=np.float32)
-
+    points = line[:max_idx + 1]
+    points = points[points[:, 0] >= 0]
+    return project_path(points, width_apply, z_off_start, z_off_end,
+                        self._car_space_transform, self._clip_region, allow_invert)
 
   def _build_path_polygon_update_line_data_dist_carrot(self, line: np.ndarray, width_apply: float, z_off_start: float, z_off_end: float, max_dist: float, allow_invert: bool = True) -> np.ndarray:
-    left_points = []
-    right_points = []
-
-    line_x = line[:, 0].astype(np.float32).copy()
-    line_y = line[:, 1].astype(np.float32).copy()
-    line_z = line[:, 2].astype(np.float32).copy()
-
-    x_prev = 0.0
-    for i in range(line_x.shape[0]):
-      if i > 0 and line_x[i] < x_prev:
-        line_x[i] = x_prev
-      x_prev = line_x[i]
-
-    idxs = np.arange(line_x.shape[0], dtype=np.float32)
-
+    distances = []
     dist = 2.0
-    exit_flag = False
-    while not exit_flag:
-      if dist >= max_dist:
-        dist = max_dist
-        exit_flag = True
-
-      z_off = self._carrot_interp(dist, [0.0, 100.0], [z_off_start, z_off_end])
-      y_off = self._carrot_interp(z_off, [-3.0, 0.0, 3.0], [1.5, 0.5, 1.5]) * width_apply
-      idx = self._carrot_interp(dist, line_x, idxs)
-      if idx >= line_x.shape[0]:
-        idx = line_x.shape[0] - 1
-
-      line_y1 = self._carrot_interp(idx, idxs, line_y)
-      line_z1 = self._carrot_interp(idx, idxs, line_z)
-
-      left = self._map_to_screen(dist, line_y1 - y_off, line_z1 + z_off)
-      right = self._map_to_screen(dist, line_y1 + y_off, line_z1 + z_off)
-
-      if left is not None and right is not None:
-        if not allow_invert and len(left_points) > 0 and left[1] > left_points[-1][1]:
-          dist = dist + dist * 0.15
-          continue
-        left_points.append(left)
-        right_points.insert(0, right)
-
-      if exit_flag:
-        break
+    while dist < max_dist:
+      distances.append(dist)
       dist = dist + dist * 0.15
-
-    if len(left_points) == 0:
-      return np.empty((0, 2), dtype=np.float32)
-    return np.array(left_points + right_points, dtype=np.float32)
+    distances.append(max_dist)
+    return project_path(sample_path(line, distances), width_apply, z_off_start, z_off_end,
+                        self._car_space_transform, self._clip_region, allow_invert)
 
 
   def _build_path_polygon_update_line_data_dist3_carrot(self, sm, line: np.ndarray, width_apply: float, z_off_start: float, z_off_end: float, max_dist: float, allow_invert: bool = True) -> np.ndarray:
-    left_points = []
-    right_points = []
-
-    line_x = line[:, 0].astype(np.float32).copy()
-    line_y = line[:, 1].astype(np.float32).copy()
-    line_z = line[:, 2].astype(np.float32).copy()
-
-    idxs = np.arange(line_x.shape[0], dtype=np.float32)
-    x_prev = 0.0
-    for i in range(line_x.shape[0]):
-      line_x[i] = x_prev if (i > 0 and line_x[i] < x_prev) else line_x[i]
-      x_prev = line_x[i]
+    distances = []
 
     car_state = sm['carState']
     v_ego_kph = float(car_state.vEgoCluster * 3.6)
@@ -1332,7 +1182,7 @@ class ModelRenderer(Widget):
     elif dt < 0.2:
       dt = 0.2
 
-    self._carrot_pos_t += dt
+    self._carrot_pos_t += dt * self._display_clock.frames
     if self._carrot_pos_t > 24.0:
       self._carrot_pos_t -= 24.0
 
@@ -1375,30 +1225,16 @@ class ModelRenderer(Widget):
 
       for j in range(2, -1, -1):
         dist_j = dist_function(100.0, max_dist) if exit_flag else dist_function(t - j * 1.0, max_dist)
-        z_off = self._carrot_interp(dist_j, [0.0, 100.0], [z_off_start, z_off_end])
-        y_off = self._carrot_interp(z_off, [-3.0, 0.0, 3.0], [1.5, 0.5, 1.5]) * width_apply
-
-        idx = self._carrot_interp(dist_j, line_x, idxs)
-        if idx >= line_x.shape[0]:
-          break
-
-        line_y1 = self._carrot_interp(idx, idxs, line_y)
-        line_z1 = self._carrot_interp(idx, idxs, line_z)
-
-        left = self._map_to_screen(dist_j, line_y1 - y_off, line_z1 + z_off)
-        right = self._map_to_screen(dist_j, line_y1 + y_off, line_z1 + z_off)
-        if left is not None and right is not None:
-          left_points.append(left)
-          right_points.insert(0, right)
+        distances.append(dist_j)
 
         if exit_flag:
           break
 
       i += 1
 
-    if len(left_points) == 0:
-      return np.empty((0, 2), dtype=np.float32)
-    return np.array(left_points + right_points, dtype=np.float32)
+    # Animated path order intentionally permits inversions, as before.
+    return project_path(sample_path(line, distances), width_apply, z_off_start, z_off_end,
+                        self._car_space_transform, self._clip_region)
 
 
   def _make_path_data_carrot(self, sm) -> bool:
@@ -1601,7 +1437,7 @@ class ModelRenderer(Widget):
     accel = float(car_state.aEgo)
     v_ego_kph = float(car_state.vEgo * 3.6)
 
-    seq = max(0.3, v_ego_kph / 100.0)
+    seq = max(0.3, v_ego_kph / 100.0) * self._display_clock.frames
     forward = True
     if accel < -1.0:
       forward = False
@@ -1609,9 +1445,6 @@ class ModelRenderer(Widget):
       forward = True
 
     max_seq = min(track_vertices_len // 4 + 3, 16)
-
-    if not hasattr(self, "_carrot_path_draw_seq2"):
-      self._carrot_path_draw_seq2 = -1
 
     if forward:
       self._carrot_path_draw_seq += seq
@@ -1632,7 +1465,7 @@ class ModelRenderer(Widget):
 
   def _draw_path_carrot(self, sm):
     self._refresh_carrot_params(rl.get_time())
-    if not self._make_path_data_carrot(sm):
+    if not self._render_diagnostics.call('path_geometry', self._make_path_data_carrot, sm):
       return
 
     self._update_path_end_carrot(sm)
@@ -1679,8 +1512,8 @@ class ModelRenderer(Widget):
     else:
       self._draw_animated_path_carrot(sm, show_path_mode, show_path_color, brake_valid)
 
-    self._draw_path_end_overlay_carrot()
-    self._draw_tire_trajectory_carrot(sm)
+    self._render_diagnostics.call('path_labels', self._draw_path_end_overlay_carrot)
+    self._render_diagnostics.call('tire', self._draw_tire_trajectory_carrot, sm)
 
   @staticmethod
   def _tire_grad_color(d: float, a: int) -> rl.Color:

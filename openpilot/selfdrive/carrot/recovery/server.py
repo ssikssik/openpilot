@@ -577,7 +577,12 @@ def _run_exec(args: list[str], timeout: float = TIMEOUT_SEC) -> tuple[int, str]:
 
 
 def _git_branches() -> dict:
-  _run_exec(["git", "fetch", "--all", "--prune"], 180)
+  rc, out = _run_exec([
+    "python3", str(REPO_ROOT / "common/repo_update.py"), "--repo", str(REPO_ROOT.parent),
+    "git", "fetch", "--all", "--prune",
+  ], 180)
+  if rc:
+    return {"ok": False, "error": out}
   current = (_run_exec(["git", "branch", "--show-current"], 15)[1] or "").strip()
   rc, out = _run_exec(
     ["git", "for-each-ref",
@@ -622,7 +627,7 @@ def _git_reboot() -> dict:
 def _git_command(action: str, payload: dict) -> str | None:
   """Returns a shell command string to inject into the terminal. None if invalid."""
   if action == "git_pull":
-    return "git reset --hard && git pull"
+    return "python3 -m openpilot.selfdrive.carrot.server.services.git_config"
   if action == "git_sync":
     current = (_run_exec(["git", "branch", "--show-current"], 15)[1] or "").strip()
     rc, out = _run_exec(["git", "branch", "--format=%(refname:short)"], 30)
@@ -664,7 +669,6 @@ def _git_command(action: str, payload: dict) -> str | None:
       # abort any in-progress op (';' so failures are ignored), rebuild remote
       # refs so a corrupt ref can't block fetch, then FORCE the branch to the
       # remote ('&&' chain stops only on a real failure).
-      "find .git -type f -name '*.lock' -delete 2>/dev/null; "
       "git remote set-url origin https://github.com/ajouatom/openpilot.git 2>/dev/null; "
       "git merge --abort 2>/dev/null; git rebase --abort 2>/dev/null; "
       "git cherry-pick --abort 2>/dev/null; git revert --abort 2>/dev/null; "
@@ -676,13 +680,9 @@ def _git_command(action: str, payload: dict) -> str | None:
       "git clean -xfd"
     )
   if action == "git_rebuild":
-    return (
-      "cd /data/openpilot && "
-      "scons -c && "
-      "rm -f .sconsign.dblite && "
-      "rm -rf /tmp/scons_cache && "
-      "rm -f prebuilt"
-    )
+    # "Will rebuild on next boot": leave the request for launch_chffrplus.sh,
+    # which resets build state and /data/scons_cache (not /tmp on AGNOS).
+    return "touch /data/rebuild_all.request && sync"
   return None
 
 
@@ -714,6 +714,13 @@ def _git_action(action: str, payload: dict) -> dict:
   cmd = _git_command(action, payload)
   if cmd is None:
     return {"ok": False, "error": "invalid action or missing parameters"}
+  # Execute the entire recovery transaction under the same OS lock as startup
+  # and Carrot Web. The helper is standard-library-only and works without the
+  # main web stack. It inspects abandoned index locks before running commands.
+  cmd = " ".join([
+    "python3", shlex.quote(str(REPO_ROOT / "common/repo_update.py")),
+    "--repo", shlex.quote(str(REPO_ROOT.parent)), "bash", "-c", shlex.quote(cmd),
+  ])
   return {"ok": True, "command": cmd}
 
 
@@ -744,14 +751,21 @@ def _capture_tmux_log() -> tuple[int, str]:
   os.makedirs(os.path.dirname(TMUX_LOG_PATH), exist_ok=True)
   with open(TMUX_LOG_PATH, "w", encoding="utf-8") as f:
     f.write(proc.stdout or "")
+  # Keep recovery independent of the openpilot package and native extensions.
+  try:
+    subprocess.run(['python3', str(REPO_ROOT / 'common/egpu_diagnostics.py'), TMUX_LOG_PATH],
+                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=8, check=False)
+  except (OSError, subprocess.TimeoutExpired):
+    pass
   return 0, ""
 
 
 def _tool_action(action: str, payload: dict) -> dict:
   if action == "rebuild_all":
-    # Same as the tools button: clean build + drop prebuilt, then reboot.
-    # Returned as a command so it runs in the visible PTY (like the git menu).
-    return {"ok": True, "command": "cd /data/openpilot && scons -c && rm -rf prebuilt && sudo reboot"}
+    # Same as the tools button: request a full clean build at next boot, then
+    # reboot. No scons here: the login-shell PTY resets PYTHONPATH, and a broken
+    # build environment is exactly when this button is needed.
+    return {"ok": True, "command": "touch /data/rebuild_all.request && sync && sudo reboot"}
   if action == "send_tmux_log":
     rc, err = _capture_tmux_log()
     if rc != 0:
@@ -2322,7 +2336,7 @@ RECOVERY_JS = """\"use strict\";
   async function onTool(action) {
     closeMenus();
     if (action === \"rebuild_all\") {
-      if (await appConfirm(\"Clean the build cache and reboot.\\n\\n\\u2022 scons -c\\n\\u2022 rm -rf prebuilt\\n\\u2022 sudo reboot\", { title: \"rebuild\", confirmLabel: \"Rebuild\" })) {
+      if (await appConfirm(\"Clean the build cache and reboot.\\n\\nA full clean build runs on the next boot (several minutes).\", { title: \"rebuild\", confirmLabel: \"Rebuild\" })) {
         await dispatchGit(\"rebuild_all\");
       }
       return;

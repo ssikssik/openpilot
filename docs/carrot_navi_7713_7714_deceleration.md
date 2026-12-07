@@ -1,5 +1,49 @@
 # 7713 / 7714 내비 감속 적용 비교
 
+## 2026-11-29 Waze 속도 정보와 Mapbox 경로 병용
+
+Waze/Kisa 연결은 제한속도·단속 정보만 제공하므로 Mapbox 경로 안내와 함께 사용한다.
+`CarrotServ`는 순정 내비 감속을 배제하는 전체 외부 연결 판정과, 당근내비 7713/7714의
+경로 소유권 판정을 구분한다. `carrotMan.externalRouteActive`를 통해 navd도 같은 소유권을
+사용하며, 경로 계산·geometry 선택·ATC TBT·`navInstructionCarrot`가 일치한다.
+Waze 연결 중 Mapbox 안내 메시지의 제한속도도 Waze 값을 사용한다.
+
+당근내비 연결 중에는 Waze 입력을 적용하지 않고, 안내나 geometry가 없어도 Mapbox로
+대체하지 않는다. 당근내비 종료 후에는 유효한 Mapbox 안내를 사용하며 Waze는 새 수신부터
+적용한다. Waze 수신 만료 시 유효한 Mapbox 제한속도를 다시 사용한다. Mapbox 안내가
+무효 또는 만료되면 현재/다음 ATC 턴을 지우고 Waze 속도 정보는 유지한다.
+
+회귀 테스트는 km/h·mph 입력, 단속 감속과 ATC 동시 출력, 두 당근내비 프로토콜의 우선순위,
+안내 없는 연결, 수신 만료·재연결, navd 중단/재개와 실제 경로 선택을 검증한다.
+기존 순정 내비 배제 조건과 ATC 모드·감속 공식은 유지하며, 실차 주행 검증을 뜻하지 않는다.
+
+## 2026-09-27 Jetlink 실험의 7714 연결 보호
+
+`carrot-jetlink`에서는 최초 협상에 성공한 제어 WebSocket이 연결된 동안
+다른 제어 연결의 협상 요청을 `receiver_busy`와 종료 코드 1013으로 거절한다.
+두 번째 연결이 전역 세션 ID를 바꾸면 기존 송신기가 이전 세션으로 계속 재시도하며
+데이터가 거절되는 문제가 있었다. 현재 연결이 닫히거나 기존 heartbeat로 종료되면
+다음 연결이 새 세션을 협상할 수 있다. 협상하지 않은 소켓은 소유권을 확보하지 않는다.
+만료된 세션의 데이터 검증, 지도 설정 변경 시 재협상, 7713 처리와 감속 계산은 유지한다.
+수신기 테스트는 중복 협상 거절 후 기존 데이터 수신, 소유 연결 종료 후 재접속,
+미협상 연결, 지도 설정 변경 후 재협상을 검증한다.
+
+> 후면단속 추가 처리: 외부 TMAP SDI 75/76은 마지막 50m 접근에서 위치를 기억하고
+> `AutoNaviRearCameraHoldDistance`(기본 100m, 0~300m/10m 단위)만큼 통과 후에도 상한을 유지한다.
+> 카운트다운은 원래 카메라 지점에서 끝나고, 화면의 후면단속 유지 거리는 별도로 표시한다.
+> 공유 `CarrotServ`에서 7713/7714 모두 적용하며 순정 CAN에는 후면 종류를 추정해 적용하지 않는다.
+> 세부 전환 조건은 [7714 비교 문서의 추가 처리](carrot_navi_7714_branch_comparison.md)를 참고한다.
+
+> 2026-09-13 `carrot-wip` 및 유지 중인 `carrot-*` 변경: 외부 내비 연결 중에는 순정 내비를
+> 감속·카운트다운·순정 내비 속도 표시에서 제외한다. 외부 안내 항목이 없어도 같은 우선순위를 유지하며,
+> 연결 종료/수신 만료 후에만 순정 내비를 기존 설정에 따라 사용한다. 연결 판정과 전환 테스트는
+> [7714 브랜치 비교](carrot_navi_7714_branch_comparison.md)의 2026-09-13 항목을 따른다.
+
+> 2026-09-11 `carrot-wip` 변경: 공통 속도 선택에서 모델 미래속도 제한을 제거하고,
+> 비전 커브 상한을 곡률과 남은 거리로 계산하도록 변경했다. 아래의 `navi-stream`
+> 확인 기준과 과거 설정 표는 당시 동작을 설명한다. 현재 브랜치 차이와 검증 항목은
+> [7714 브랜치 비교](carrot_navi_7714_branch_comparison.md)의 비전 커브 변경 항목을 따른다.
+
 ## 확인 기준
 
 - 저장소: `ajouatom/openpilot`
@@ -230,10 +274,13 @@ SDI를 지울 때는 더 큰 sequence로 `present: false`, `value: null`, 비어
 | 이동식 카메라 | type 7 | type 7 | mode 3에서만 적용. mode 1/2에서는 `_update_sdi()`가 limit/dist를 0으로 지움 | `cam` / 주황 `cam` |
 | 구간단속(block) | `nSdiBlockType` 2/3, block distance | primary SDI block type 2/3, block distance | type을 4로 바꾸고 block distance 사용. 단, block speed는 사용하지 않고 primary SDI speed에 안전계수를 적용 | `section` / 주황 `section` |
 | 7714 전용 section object | 없음 | `section.active`, speed limit, remaining distance | present + active + not suspended + section off-route 아님 + 전체 off-route 아님 + limit > 0일 때 type 4로 변환 | `section` / 주황 `section` |
-| 방지턱 | primary/plus type 22 | primary/secondary type 22 | `roadcate > 1`, mode >= 2. payload speed는 무시하고 `AutoNaviSpeedBumpSpeed` 사용. 단, 7714는 road category 갱신 순서/기본값 문제로 type 22가 수신되어도 후보 생성에 실패할 수 있음 | `bump` / 주황 `bump` |
-| 차량 수신 과속카메라 | `carState.speedLimit/speedLimitDistance` | 동일 | 차량 CAN에서 단속속도만 수신하며 Hyundai `CarState`가 `speedLimit × (VehicleSpeedCameraDistanceTime / 10)`으로 가상거리 생성. `VehicleSpeedCameraControlMode`에 따라 미사용·항상 적용·가속페달 속도 하한·가속페달 입력 중 해제를 선택 | `hda` / 라벤더 `cam`, 하한 적용 시 `gas` |
-| 차량 내비 CAN 정확거리/구간 | `carState.speedLimitDistance/speedBumpDistance/vehicleNaviSectionActive` | 동일 | `VehicleNaviCanControl`이 켜진 Hyundai CAN-FD에서 0x4BE alert spot의 Offset을 휠 주행거리로 추적. 카메라는 기존 `hda`, Value 6 방지턱은 별도 후보, 종류 7의 30 초과 제한속도 구간은 안전계수를 적용한 연속 상한으로 계산 | `hda`, `hda_section`, `hda_bump` / 라벤더 `cam`, `section`, `bump` |
+| 방지턱 | primary/plus type 22 | primary/secondary type 22 | `roadcate > 1`, mode >= 2. payload speed는 무시하고 `AutoNaviSpeedBumpSpeed` 사용. 실제 감속 중 새 가속 입력이 들어오면 이벤트 종료까지 가속 최고속도를 하한으로 유지. 단, 7714는 road category 갱신 순서/기본값 문제로 type 22가 수신되어도 후보 생성에 실패할 수 있음 | `bump` / 주황 `bump`, 오버라이드 시 `gas` |
+| 차량 수신 과속카메라 | `carState.speedLimit/speedLimitDistance` | 동일 | 차량 CAN에서 단속속도만 수신하며 Hyundai `CarState`가 `speedLimit × (VehicleSpeedCameraDistanceTime / 10)`으로 가상거리 생성. `VehicleSpeedCameraControlMode`에 따라 미사용·항상 적용·감속 중 가속 이벤트 무시·가속페달 입력 중 해제를 선택 | `hda` / 라벤더 `cam`, 오버라이드 시 `gas` |
+| 차량 내비 CAN 정확거리/구간 | `carState.speedLimitDistance/speedBumpDistance/vehicleNaviSectionActive` | 동일 | `VehicleNaviCanControl`이 켜진 Hyundai CAN-FD에서 0x4BE 또는 PV5 CAN-FD wrapper의 alert spot Offset을 휠 주행거리로 추적. 카메라는 기존 `hda`, Value 6 방지턱은 별도 후보로 계산하고 실제 감속 중 새 가속 입력에는 이벤트 오버라이드를 적용. PV5 구간단속은 0x380 알림 이후 신선한 0x380/0x364의 일치하는 제한속도·단속 상태로 유지 | `hda`, `hda_section`, `hda_bump` / 라벤더 `cam`, `section`, `bump`, 오버라이드 시 `gas` |
 | 차량 내비 CAN 30 km/h 구간 | `carState.schoolZoneActive` | 동일 | `VehicleNaviSchoolZoneControl`이 켜지고 0x4BE 종류 7이 30 km/h를 알리면 30 km/h 후보 적용. 차량의 30 카메라 상태 종료, 비-30 종류 7, 경로 재계산 또는 1 km 주행 시 해제. 가속페달 동작은 `VehicleSpeedCameraControlMode`를 따름 | `school` / 라벤더 `school`, mode 2 하한 적용 시 `gas` |
+
+차량 순정 내비의 0x4BA 곡률 프로파일은 경로·차선 연계 신뢰도가 충분하지 않아 파싱, 속도제어,
+설정 및 화면 표시에서 사용하지 않는다. 0x4BE 기반 카메라·구간단속·방지턱·school 기능과는 별개다.
 | 도로 제한속도 | `nRoadLimitSpeed` | `road_limit_kph` | `AutoRoadSpeedLimitOffset >= 0`, active >= 2, road limit valid일 때 limit+offset | `road` / 주황 `road` |
 | 현재 TBT | `nTBTTurnType/nTBTDist` | `guidance_current.turn_type/distance_m` | 지원 turn type이 `xTurnInfo`로 변환되고 `AutoTurnControl`이 2 또는 3일 때 속도 목표 계산 | `atc` / 주황 `turn` |
 | 다음 TBT | `nTBTTurnTypeNext/nTBTDistNext` | `guidance_next` | 현재 거리 + 다음 거리를 사용하고 같은 ATC 설정 적용 | `atc2` / 주황 `turn` |
@@ -263,12 +310,14 @@ Hyundai `CarState`가 설정을 약 1초마다 다시 읽으며, 값이 바뀌�
 |---:|---|
 | 0 | 차량 수신 과속카메라 후보를 만들지 않는다. 원시 `carState.speedLimit` 표시는 유지될 수 있다. |
 | 1 | 가속페달 상태와 무관하게 후보를 항상 적용한다. 가속페달 속도 하한은 만들지 않는다. |
-| 2 | 차량 수신 과속카메라가 최종 후보일 때, 가속페달로 도달한 최고속도를 `gas_override_speed`에 저장하고 감속 목표의 하한으로 유지한다. |
+| 2 | 차량 수신 과속카메라가 최종 후보이고 계산 목표가 현재 차량속도보다 낮아 실제 감속을 요구할 때, 새로 가속페달을 밟으면 현재 이벤트를 무시하는 것으로 판단한다. 감속구간에서 가속으로 도달한 최고속도를 `gas_override_speed`에 저장하고 감속 목표 하한으로 유지한다. |
 | 3 | 가속페달을 밟는 동안 차량 수신 과속카메라 후보만 제외하고, 페달을 놓으면 다시 적용한다. |
 
-mode 2의 하한은 source 변경, 정차, 브레이크 입력, 제한속도 변경 또는 정상 목표가 150 km/h를 넘을 때
-초기화된다. 이 모드 선택은 차량 CAN의 `hda`와 `school`에 적용하며 다른 감속 source의 기존 공통 오버라이드 정책을 변경하지
-않는다. 그 외 source에서는 `road`/`vturn`/`route`/`bump` 등의 기존 속도 하한을 유지하고,
+mode 2는 실제 감속 요구 전에 밟아 계속 유지한 가속페달로 하한을 미리 만들지 않는다. 실제 감속 중 새 가속 입력으로 오버라이드가 시작된 뒤에는
+가속으로 도달한 최고속도까지 저장값을 높이고, 페달을 놓아도 이벤트가 끝날 때까지 그 하한을 유지한다.
+하한은 source 변경, 정차, 브레이크 입력, 제한속도 변경 또는 정상 목표가 150 km/h를 넘을 때 초기화된다.
+이 모드 선택은 차량 CAN의 `hda`, `hda_section`, `school`에 적용한다. 차량 CAN 방지턱 `hda_bump`와 내비 방지턱 `bump`는
+모드와 무관하게 같은 감속 중 새 가속 입력·이벤트 최고속도 하한 정책을 사용한다. 그 외 source에서는 `road`/`vturn`/`route` 등의 기존 속도 하한을 유지하고,
 `cam`/`section`/`police`는 기존과 같이 하한을 초기화한다.
 
 ### 차량 내비 CAN 정확거리 정책
@@ -277,6 +326,47 @@ mode 2의 하한은 source 변경, 정차, 브레이크 입력, 제한속도 변
 하나를 켜면 Hyundai CAN-FD `0x4BE` `ProfileType=16`(Alert Information Spot)을 해석한다.
 전자는 카메라·방지턱 거리 제어, 후자는 종류 7의 30 km/h 구간 상한만 활성화한다.
 확인된 값은 다음과 같다.
+
+Kia PV5는 기존 8바이트 메시지를 그대로 보내지 않고 CAN-FD wrapper에 넣는다. E-CAN `0x364`
+bytes 8–15는 `HDA_INFO_4A3`, E-CAN `0x093` bytes 8–15는 `NEW_MSG_4BE`와 같은 필드 배치로
+해석한다. A-CAN `0x380` byte 3 bit 6은 약 4.7초 동안 켜졌다 꺼지는 알림이 반복되어,
+꺼짐이나 값 `0x04`를 카메라 통과 판정으로 사용하지 않는다. 현재 단속은 신선한
+`0x364 MapSource=2`와 같은 제한속도의 가까운 거리 프로파일을 연결한다. 짧은 알림 종료만으로는
+연결을 끊지 않지만, 단속 상태 종료·제한속도 변경·유효하지 않은 제한속도 또는 메시지 유실은
+현재·대기 카메라를 모두 해제한다. 취소 시 이미 수신된 카메라 프로파일도 소비하여 재삽입을 막는다.
+두 메시지는 올바른 길이·버스 상태와 1초 이내 수신을 모두 만족해야 한다.
+PV5에는 현재 경로/위치 `0x4B9/0x4B4` 입력이 연결되지 않았으므로 기존 경로 초기화 코드를
+경로 이탈 검출로 볼 수 없다. 순정 단속 상태가 같은 값으로 계속되면 별도로 이탈을 판별할 수 없다.
+
+휠 주행거리로 현재 목표에 도달하면 해당 이벤트를 제거하고 같은 안내를 소비한다.
+다음 거리 후보만으로 감속하지 않으며, 새 유효 안내와 새 거리 정보가 연결되어야 한다.
+연결할 거리가 없으면 해당 안내의 가상거리를 사용한다. 가상거리 0은 통과 증거가 아니므로
+안내가 유효한 동안 최솟값 1m를 유지한다. 단속 상태 종료·변경·유실 후에는 이전 거리를 복원하지 않는다.
+PV5에서는 일반 카메라와 Value 6 방지턱을 지원하고, 종류 7 프로파일만으로 구간단속·
+30 km/h 구간을 활성화하지 않는다. 카메라 취소는 방지턱 처리에 적용하지 않는다.
+
+2026-09-21 후속 로그는 알림 종료 때 남은 거리 139m의 30 km/h 카메라가 삭제되고
+1327m 앞 50 km/h 카메라로 바뀌는 오류를 재현했다. 이전 구간이 없어 초기 목록은 기록된
+거리와 휠 주행거리에서 복원했으며, 506a68db 재생의 거리 최대 오차는 0.000066m였다.
+이번 수정은 앞선 MapSource=1 구간에서 예전 거리 후보를 해제하므로, 신고 지점은 현재
+30 km/h 안내의 가상거리로 처리한다. 54.703초에 거리 127.68m/감속 후보 53.98 km/h로
+유지되며, 기존 50 km/h·1325.90m/186.30 km/h 후보로 바뀌지 않는다.
+앞선 6구간의 거리 없는 50 km/h 안내도 재생 확인한다. 취소·복구·거리 소진 후 대기와
+새 프로파일 수신은 합성 테스트로 검증하며 실제 경로 이탈·통과 위치 검증을 대신하지 않는다.
+
+PV5 구간단속은 A-CAN `0x380` byte 10 bit 4 (`SECTION_ALERT`) 상승 에지로 시작한다.
+2026-09-07 로그에서 이 신호는 진입 때 약 5초간 켜졌다가 꺼지고 구간 중간에도 다시 발생했다.
+알림이 끝나도 `0x380` byte 12와 `0x364 SPEED_LIMIT`가 같고 `MapSource=2`이면 상한을 유지한다.
+두 제한속도는 30 초과 150 이하의 5 단위 값이어야 한다. 값이 바뀌거나 불일치하면 해제하고,
+`MapSource != 2`, 0 제한속도, 버스 timeout, 잘못된 프레임 길이, 1초 초과 수신 지연에도 해제한다.
+신호 유실 뒤에는 알림이 꺼진 새 프레임을 거쳐 다음 상승 에지를 받아야 재활성화한다.
+설정 재활성화·구간 중 재시작도 다음 알림까지 기다릴 수 있다. 학교구역 제어는 계속 미지원이다.
+
+검증: `000001f9--268e157ef8`의 `--12` 56.631초에 80 상한 시작, `--13` 1.682초에
+알림이 꺼져도 유지. 업로드되지 않은 `--14`는 재생에서 신호 공백으로 처리했다.
+`--15` 40.288초 재알림으로 다시 활성화한 뒤 `--16/17` 전체에서 유지했고,
+`--18` 12.490초 `0x364` 변화로 해제했다. 실제 단속 종점 통과는 아직 검증되지 않았으며,
+이번 종료는 중간 이탈이다. 평균속도·남은거리는 계산하지 않고 기존 `hda_section` 상한을 사용한다.
 
 - `Value=0x06`: 방지턱 후보. `carState.speedBumpDistance`로 전달하고
   `AutoNaviSpeedCtrlMode >= 2`일 때 `AutoNaviSpeedBumpSpeed/Time`을 적용한다.
@@ -301,7 +391,16 @@ mode 2의 하한은 source 변경, 정차, 브레이크 입력, 제한속도 변
   `VehicleNaviCanControl`과 차량 카메라 상태가 유지되는 동안 `hda_section` 후보를 100 km/h에
   `AutoNaviSpeedSafetyFactor`를 적용한 연속 상한으로 사용한다. 차량 카메라 상태 종료 또는 경로
   재계산에서 해제한다. 같은 로그의 `Value=0x150`, `Offset=1997`은 실제 구간 종료까지 휠 적산거리
-  1959 m와 근접하므로 가상거리보다 우선하는 정확거리 카메라 후보로 사용한다.
+  1959 m와 근접하므로 미래 정확거리 카메라 후보로 보관한다. 현재 카메라 경고가 활성화된 동안에는
+  같은 속도라는 이유만으로 이 먼 종점 거리를 현재 경고에 연결하지 않는다. 구간 제한은 별도 상한으로 유지한다.
+
+현재 카메라 경고와 미래 거리의 연결은 경고 시작 시점의 가상거리 끝점에 40m 오프셋 여유를 더한
+절대 위치 안에서만 허용한다. 이 위치는 차량 이동에 따라 앞으로 밀리지 않는다. 가까운 일치 후보가
+없으면 현재 경고만의 가상거리를 사용하므로 이전 미래 후보의 긴 거리를 물려받지 않는다.
+새 경고·제한속도 변경 시 끝점을 다시 잡고, 가상거리 설정 변경도 반영한다. 경로 후보 삭제는 현재 경고의
+끝점을 초기화하지 않는다. 실제·가상 거리가 소진되어도 현재 경고가 켜져 있으면 최소 1m를 유지해
+카메라 감속 후보를 유지하며, 경고 종료 시 일치했던 이벤트만 제거하고 나머지 미래 후보는 보존한다.
+이는 2026-09-13 `carrot-wip` 및 유지 중인 `carrot-*`의 순정 CAN 처리 변경이며 과거 비교 브랜치에는 소급하지 않는다.
 
 각 이벤트는 수신 시점 누적 주행거리와 `Offset`을 더한 절대 위치로 보관하고, 이후 실제 주행거리를
 차감한다. `0x4B9 CalculatedRoute=2`(off route/recalculating)를 받으면 거리 기반 경로 후보를 즉시 모두
@@ -464,9 +563,11 @@ on-road UI, mici UI, cluster live UI의 보조속도 영역은 선택된 감속 
 활성이고 다른 모든 후보보다 낮아 실제 winner가 되어야 한다. 방지턱도 같은 방식으로 `bump`가 winner일
 때만 표시된다. `longitudinalPlan.cruiseTarget`의 eco 표시 조건이 먼저 참이면 `eco`가 우선 표시된다.
 `VehicleSpeedCameraControlMode=2`에서 차량 수신 과속카메라 `hda`, 구간단속 `hda_section` 또는 30 km/h 구간 `school`이 winner이고
-가속페달 속도 하한이 더 높으면 최종 source가 `gas`로 바뀐다. 다른 감속 source에는 이 모드 선택을 적용하지 않으며, 각 source의
-기존 공통 가속페달 오버라이드 동작을 그대로 유지한다. 차량 CAN 방지턱 `hda_bump`는 카메라 모드와 무관하게 가속페달
-오버라이드를 허용한다. `school`에서 mode 2의 `gas`가 연속 3초 이상 유지되면 현재 school 구간을 억제하고,
+계산 목표가 현재 차량속도보다 낮아진 뒤 새로 가속페달을 밟으면 현재 감속 이벤트를 무시하는 오버라이드를 시작한다. 오버라이드 중
+가속으로 도달한 최고속도가 하한이 되며, 이 하한이 계산 목표보다 높으면 최종 source가 `gas`로 바뀐다. 감속 전에 밟아 계속 유지한
+가속페달은 하한을 만들지 않고, 이벤트 source가 끝나면 하한을 초기화한다.
+다른 감속 source에는 이 모드 선택을 적용하지 않는다. 차량 CAN 방지턱 `hda_bump`와 내비 방지턱 `bump`는 카메라 모드와
+무관하게 실제 감속 중 새 가속 입력으로 같은 이벤트 오버라이드를 시작한다. `school`에서 mode 2의 `gas`가 연속 3초 이상 유지되면 현재 school 구간을 억제하고,
 차량의 `schoolZoneActive`가 끝난 뒤 다음 구간에서 다시 활성화한다.
 
 카운트다운은 같은 종류의 다음 카메라·방지턱·회전까지 거리가 20 m 또는 현재 2초 주행거리보다 크게 증가하면 새 목표로
@@ -590,33 +691,6 @@ km/h다.
 - `test_carrot_navi_route_bridge.py`는 양쪽 route 경로와 7714 tombstone/disconnect ownership을 단언한다.
 - Windows 환경에는 전체 openpilot Linux 의존성과 pytest가 없어 전체 test suite는 실행하지 못했다.
 
-## 차량 순정 내비 0x4BA 커브 후보
+## 2026-10-12 carrot-nav 지도 모델 연동
 
-Hyundai CAN-FD 차량에서 수신되는 `0x4BA` ADASIS v2 Profile Short의 `ProfileType=1`은 전방 도로
-곡률이다. `Value0`은 ADASIS v2 표준의 10-bit 비선형 곡률값으로 복호화하고, `Offset`을 현재
-위치로부터 해당 곡률점까지의 거리로 사용한다. 확인한 아이오닉5 로그에서는 `Value1`이 항상 0으로
-채워져 있어 제어에는 검증된 `Value0` 곡률점만 사용한다.
-
-`CarState`는 곡률점을 주행거리 기준으로 추적하여 다음 세 필드를 발행한다.
-
-- `vehicleNaviCurveDistance`: 현재 선택된 곡률점까지 거리
-- `vehicleNaviCurveSpeed`: 목표 횡가속도 1.9 m/s²로 계산한 100% 기준 속도
-- `vehicleNaviCurveCurvature`: 복호화한 곡률(1/m)
-
-`VehicleNaviCurveControl=1`이고 목적지 탐색 경로(`CalculatedRoute=1`)일 때 `CarrotServ`가 이 값을
-감속 후보로 추가한다. `VehicleNaviCurveMppControl=1`을 추가로 켜면 목적지가 없는 예상 경로
-(`CalculatedRoute=0`, MPP)에서도 곡률 감속을 허용한다. 최종 목표속도는
-`vehicleNaviCurveSpeed × VehicleNaviCurveSpeedFactor / 100`이며, 기본 100%, 조절 범위는
-50~200%다. 기존 `AutoCurveSpeedLowerLimit`, `AutoNaviSpeedCtrlEnd`,
-`AutoNaviSpeedDecelRate`를 그대로 적용하고, 후보가 이기면 `desiredSource=hda_curve`, UI label은
-차량 내비 색상의 `curve`다. 두 설정은 주행 중 다시 읽으므로 재시작이 필요 없다.
-
-선택된 커브 곡률점을 통과한 뒤에도 제한속도를 즉시 해제하지 않는다. 뒤따르는 0x4BA 점 중
-곡률이 충분히 작아 기준속도가 250 km/h로 포화되는 점을 해당 커브의 종료점으로 보고, 그 지점을
-통과하는 순간 커브 제한을 해제한다. 종료점 프로파일이 누락된 경우에만 곡률점 이후 120 m를
-보수적인 fallback 종료거리로 사용한다. 제한이 해제되면 종방향 제어의 일반 가속 제한 안에서
-기존 크루즈 설정속도로 복귀한다.
-
-목적지가 없을 때 `0x4B9 CalculatedRoute=0`은 내비가 예측한 전방 경로(MPP)를 뜻하고, 목적지를
-탐색한 경로는 `CalculatedRoute=1`로 전달된다. `CalculatedRoute=2` 재탐색 신호에서는 기존
-곡률 캐시를 즉시 비워 이전 경로의 커브가 남지 않게 한다.
+`carrot-nav`에서 기존 7713/7714 TBT·route를 콤마의 새 eGPU Nav 모델 입력에 연결했습니다. 연결된 외부 네비가 지도 경로와 안내를 모두 소유하며, 경로가 없거나 이탈 상태이면 저장된 Mapbox 경로를 섞지 않습니다. 외부 경로 수신은 Mapbox 목적지를 덮어쓰지 않고, 연결 종료 후 Mapbox가 재계산합니다. 기존 과속카메라·구간·회전 감속 계산과 순정 네비 우선순위 규칙은 유지합니다. [통합 설계와 검증 범위](nav_model_integration_20261012.md)를 참고하세요. 이 변경은 carrot-nav 전용이며 다른 브랜치의 동작을 변경한 것으로 해석하지 않습니다.

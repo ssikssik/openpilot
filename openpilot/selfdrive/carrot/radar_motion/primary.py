@@ -4,14 +4,17 @@
 from __future__ import annotations
 
 import math
+from collections import deque
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from typing import Any
 
 from openpilot.selfdrive.carrot.radar_motion.predictor import (
   MIN_PREDICTED_PATH_OVERLAP_S,
+  PATH_OVERLAP_HALF_WIDTH_M,
   RadarMotionPrediction,
   project_to_model_path,
+  turning_corner_path_entry_allowed,
 )
 
 
@@ -37,13 +40,6 @@ VISION_ONLY_CORROBORATION_MAX_DPATH_DELTA_M = 2.0
 VISION_ONLY_CORROBORATION_MAX_VLEAD_DELTA_MPS = 20.0
 VISION_CORROBORATED_MIN_OBSERVED_S = 0.25
 VISION_CORROBORATED_MAX_OBSERVATION_GAP_S = 0.15
-VISION_ONLY_RADAR_TRACK_MODE = -2
-VISION_ONLY_CUTIN_HISTORY_S = 0.60
-VISION_ONLY_CUTIN_MIN_HISTORY_S = 0.25
-VISION_ONLY_CUTIN_MIN_START_DPATH_M = 1.20
-VISION_ONLY_CUTIN_MAX_CURRENT_DPATH_M = 2.20
-VISION_ONLY_CUTIN_MIN_INWARD_TRAVEL_M = 0.25
-VISION_ONLY_CUTIN_MIN_INWARD_RATIO = 0.70
 PRIMARY_RADAR_SOURCES = frozenset(("frontRadar", "scc"))
 LOW_SPEED_SCC_MAX_VLEAD_MPS = 5.0
 STATIONARY_VISION_MIN_PROB = VISION_LEAD_MIN_PROB
@@ -62,11 +58,69 @@ STATIONARY_FRONT_MIN_VISION_SUPPORT_FRAMES = 3
 STATIONARY_CONFIRMATION_S = 0.25
 STATIONARY_RADAR_ONLY_CONFIRMATION_S = 0.50
 STATIONARY_MAX_ABS_VLEAD_MPS = 4.0
+# 11-08 tunnel FCW: the vision lead jumped (24 -> 23 m but 7.3 -> 3.8 m/s, then
+# 37.5 -> 18.9 m) onto stationary reflectors 12-24 m short of the lead we kept measuring, and _match_moving adopted them
+# as fresh identities at once. Right after such a jump a fresh stationary-class track that sits between us and a central
+# moving front track is left to _match_stationary for a few frames; a track continuous with last frame's lead is not fresh.
+VISION_LEAD_MAX_POSITION_JUMP_M = 2.5
+VISION_LEAD_MAX_SPEED_JUMP_MPS = 3.0
+VISION_LEAD_MAX_GAP_S = 0.15
+FRESH_STATIONARY_VISION_CONTINUITY_FRAMES = 3  # the recorded phantoms lasted 1, 1, 3 and 1 frames
+FRESH_STATIONARY_GATE_MAX_ABS_VLEAD_MPS = 1.5   # reflectors read 0.0-0.2 m/s; a car creeping at 3 m/s is not gated
+MOVING_LEAD_SHIELD_MAX_DPATH_M = 1.0
+MOVING_LEAD_SHIELD_MAX_GAP_M = 40.0            # the lead was 12-24 m beyond the reflectors; a car far ahead is no shield
 STATIONARY_TURN_MIN_ABS_YAW_RATE_RAD_S = 0.10
 STATIONARY_TURN_CORNER_MIN_VISION_PROB = 0.80
 STATIONARY_HELD_CORNER_MAX_ABS_VLEAD_MPS = 8.0
+STATIONARY_MEASUREMENT_DROPOUT_HOLD_S = 0.10
 STATIONARY_MAX_VISION_SPEED_DELTA_MPS = 12.0
 STATIONARY_TRUSTED_MAX_VISION_SPEED_DELTA_MPS = 20.0
+# Some long-range models identify the correct stopped vehicle but keep its
+# velocity close to traffic speed for another second.  Permit that single
+# contradictory signal only after a confirmed front-radar return has stayed
+# tightly locked to the visual position on a straight road.
+STATIONARY_FRONT_POSITION_LOCK_MIN_DREL_M = 60.0
+STATIONARY_FRONT_POSITION_LOCK_MIN_OBSERVED_S = 0.50
+STATIONARY_FRONT_POSITION_LOCK_MIN_TRACK_STATE = 2
+STATIONARY_FRONT_POSITION_LOCK_MAX_ABS_VLEAD_MPS = 1.5
+STATIONARY_FRONT_POSITION_LOCK_MAX_VISION_SPEED_DELTA_MPS = 18.0
+STATIONARY_FRONT_POSITION_LOCK_MAX_DISTANCE_ERROR_M = 5.0
+STATIONARY_FRONT_POSITION_LOCK_MAX_YREL_ERROR_M = 1.25
+STATIONARY_FRONT_POSITION_LOCK_MAX_DPATH_M = 1.0
+STATIONARY_FRONT_POSITION_LOCK_MAX_ABS_YAW_RATE_RAD_S = 0.02
+# On a gentle curve, use repeated visual position agreement and continuous
+# measured front motion to establish the identity before tolerating model speed
+# error. A long-lived radar ID alone is not a visual position history.
+STATIONARY_FRONT_ANCHOR_MIN_FRAMES = 2
+STATIONARY_FRONT_ANCHOR_MAX_AGE_S = 0.50
+STATIONARY_FRONT_ANCHOR_MAX_ABS_VLEAD_MPS = 2.0
+STATIONARY_FRONT_ANCHOR_MAX_SPEED_JUMP_MPS = 2.0
+STATIONARY_FRONT_ANCHOR_MAX_VISION_SPEED_DELTA_MPS = 24.0
+STATIONARY_FRONT_ANCHOR_VSTD_SIGMA = 4.0
+STATIONARY_FRONT_ANCHOR_MAX_DPATH_M = 1.25
+# Repeated visual position agreement can complete stationary confirmation
+# while the measured front track is being observed. Existence confidence is
+# separate from model speed uncertainty; the existing speed/conflict vetoes
+# still apply when this evidence is used.
+STATIONARY_FRONT_POSITION_HISTORY_MIN_PROB = 0.70
+STATIONARY_FRONT_POSITION_HISTORY_CONFIRM_PROB = 0.80
+STATIONARY_FRONT_POSITION_HISTORY_MAX_RANGE_RESIDUAL_M = 0.75
+STATIONARY_FRONT_RANGE_XSTD_SIGMA = 2.0
+STATIONARY_FRONT_RANGE_MAX_ERROR_M = 25.0
+STATIONARY_FRONT_RANGE_MAX_FRACTION = 0.25
+STATIONARY_FRONT_RANGE_MAX_YREL_ERROR_M = 2.0
+STATIONARY_FRONT_RANGE_MAX_DPATH_M = 1.5
+STATIONARY_MOVING_CORNER_CONFIRMATION_S = 0.15
+STATIONARY_MOVING_CORNER_HISTORY_S = 1.0
+STATIONARY_MOVING_CORNER_MIN_HISTORY_S = 0.50
+# A separate measured moving target can disprove the velocity-error hypothesis.
+# Its range, lateral position, and speed must all agree with the current vision.
+STATIONARY_MOVING_VISION_MIN_SPEED_DELTA_MPS = 6.0
+STATIONARY_MOVING_VISION_MAX_SPEED_ERROR_MPS = 2.5
+STATIONARY_MOVING_VISION_MAX_YREL_ERROR_M = 1.25
+STATIONARY_TURN_FRONT_MIN_ABS_YAW_RATE_RAD_S = 0.02
+STATIONARY_TURN_FRONT_FAST_VISION_SPEED_DELTA_MPS = 6.0
+STATIONARY_TURN_FRONT_FAST_VISION_MAX_YREL_ERROR_M = 1.25
 STATIONARY_VISION_DISTANCE_FRACTION = 0.30
 STATIONARY_VISION_DISTANCE_MAX_M = (
   VISION_RADAR_MAX_DISTANCE_ERROR_M
@@ -74,8 +128,23 @@ STATIONARY_VISION_DISTANCE_MAX_M = (
 STATIONARY_FRESH_MAX_DPATH_M = 2.0
 STATIONARY_HELD_MAX_DPATH_M = 4.0
 STATIONARY_HELD_FRONT_NO_VISION_MAX_DPATH_M = 1.1
+STATIONARY_HELD_FRONT_DEPARTURE_DPATH_M = STATIONARY_FRESH_MAX_DPATH_M
+STATIONARY_HELD_FRONT_DEPARTURE_CONFIRMATION_S = 0.25
 STATIONARY_RADAR_ONLY_HELD_MAX_DPATH_M = 1.2
 STATIONARY_RADAR_ONLY_CORNER_MAX_DPATH_M = 0.50
+STATIONARY_RADAR_ONLY_FRONT_MIN_TRACK_STATE = 2
+STATIONARY_RADAR_ONLY_FRONT_FAR_DREL_M = 80.0
+STATIONARY_RADAR_ONLY_FRONT_NEAR_MAX_DPATH_M = 1.1
+STATIONARY_RADAR_ONLY_FRONT_FAR_MAX_DPATH_M = 1.5
+STATIONARY_RADAR_ONLY_FRONT_MAX_PATH_Y_OFFSET_M = 1.5
+STATIONARY_RADAR_ONLY_FRONT_MAX_ABS_YAW_RATE_RAD_S = 0.02
+# A stopped vehicle first seen only by corner radar at close range is
+# indistinguishable from a curb, pole, or road-edge reflection that sweeps
+# through the curved model path. Real stopped leads normally have already
+# been observed farther away or are corroborated by vision/front radar/SCC.
+# Keep the useful early corner-only acquisition, but do not turn a newly
+# appearing close reflection directly into a braking lead.
+STATIONARY_RADAR_ONLY_CORNER_MIN_ACQUISITION_DREL_M = 70.0
 STATIONARY_RADAR_ONLY_CROSS_SOURCE_MAX_DREL_M = 7.0
 STATIONARY_RADAR_ONLY_CROSS_SOURCE_MAX_DPATH_M = 1.5
 STATIONARY_RADAR_ONLY_CROSS_SOURCE_MAX_VLEAD_MPS = 2.0
@@ -84,6 +153,11 @@ STATIONARY_VISION_CROSS_SOURCE_MAX_DREL_M = 5.0
 STATIONARY_VISION_CROSS_SOURCE_MAX_YREL_M = 0.75
 STATIONARY_VISION_CROSS_SOURCE_MAX_VLEAD_MPS = 2.5
 STATIONARY_VISION_CROSS_SOURCE_CORNER_MAX_ABS_VLEAD_MPS = 6.0
+# Only mutually agreeing front/corner measurements may tolerate this larger
+# model error. Radar-to-radar range, lateral and velocity gates stay unchanged.
+STATIONARY_PAIRED_VISION_DISTANCE_SCALE = 2.0
+STATIONARY_PAIRED_VISION_MAX_SPEED_DELTA_MPS = 30.0
+STATIONARY_PAIRED_VISION_MAX_YREL_ERROR_M = 1.25
 STATIONARY_VISION_PATH_OUTLIER_MAX_DPATH_M = 8.0
 STATIONARY_VISION_PATH_OUTLIER_MIN_PROB = 0.85
 STATIONARY_VISION_PATH_OUTLIER_HOLD_S = 0.20
@@ -96,14 +170,32 @@ STATIONARY_CLOSER_HANDOFF_MAX_DREL_DELTA_M = 5.0
 STATIONARY_CLOSER_HANDOFF_MAX_YREL_DELTA_M = 0.75
 STATIONARY_CLOSER_HANDOFF_MAX_VLEAD_DELTA_MPS = 2.0
 STATIONARY_CLOSER_HANDOFF_MIN_COST_GAIN = 0.10
+STATIONARY_CLOSER_HANDOFF_COST_HOLD_MIN_S = 0.15
+STATIONARY_CLOSER_HANDOFF_HOLD_COST_GAIN = 0.05
 STATIONARY_CLOSER_HANDOFF_RANGE_MAX_YREL_DELTA_M = 1.25
 STATIONARY_CLOSER_HANDOFF_MAX_DPATH_M = 1.0
 STATIONARY_CLOSER_HANDOFF_MAX_VISION_YREL_ERROR_M = 1.0
 STATIONARY_CLOSER_HANDOFF_MIN_VISION_RANGE_GAIN_M = 0.75
+# A distinct nearer stopped body can be more than 5 m ahead of the held one.
+# Reassociate only when vision resolves it clearly, not merely because it is
+# closer. Keep the ordinary matcher, measured front quality, and a longer hold.
+STATIONARY_DISTINCT_HANDOFF_MAX_VISION_ERROR_M = 2.5
+STATIONARY_DISTINCT_HANDOFF_MAX_ERROR_RATIO = 0.5
+STATIONARY_DISTINCT_HANDOFF_CONFIRMATION_S = 0.50
+# Close-range queue handoff. A front return on the near side of a merging
+# vehicle can be offset from the visual center even while their bodies overlap.
+CLOSE_XYV_HANDOFF_MAX_DREL_M = 8.0
+CLOSE_XYV_HANDOFF_MAX_EGO_SPEED_MPS = 5.0
+CLOSE_XYV_HANDOFF_CONFIRMATION_S = 0.20
+CLOSE_XYV_HANDOFF_MAX_FRAME_GAP_S = 0.10
+STATIONARY_CLOSER_THAN_MOVING_MIN_DREL_GAIN_M = 3.0
 # Keep radar-only moving promotion disjoint from the stationary fallback.
 # A front-only point in this band needs vision, corner, or permitted SCC
 # corroboration instead of bypassing stationary-reflection safeguards.
 RADAR_ONLY_MOVING_MIN_VLEAD_MPS = STATIONARY_MAX_ABS_VLEAD_MPS
+# A confirmed front lead may brake to zero without becoming a new stationary
+# acquisition. Bound the small negative speed noise seen around standstill.
+RADAR_ONLY_MOVING_HELD_FRONT_MIN_VLEAD_MPS = -1.0
 RADAR_ONLY_MOVING_CONFIRMATION_S = 0.25
 RADAR_ONLY_MOVING_TENTATIVE_CONFIRMATION_S = 0.75
 RADAR_ONLY_MOVING_FAR_CORNER_CONFIRMATION_S = 1.0
@@ -113,6 +205,11 @@ RADAR_ONLY_MOVING_CLOSER_SWITCH_MAX_DPATH_M = 0.5
 RADAR_ONLY_MOVING_MAX_DREL_M = 100.0
 RADAR_ONLY_MOVING_MID_DREL_M = 60.0
 RADAR_ONLY_MOVING_FAR_DREL_M = 80.0
+# A close-born corner-only return has neither cross-sensor corroboration nor
+# lateral entry history. Do not turn that ambiguous reflection directly into
+# a primary control lead; real close cut-ins remain handled by the occupancy
+# path, while a far-acquired identity may be held as it approaches.
+RADAR_ONLY_MOVING_CORNER_MIN_ACQUISITION_DREL_M = 70.0
 RADAR_ONLY_MOVING_NEAR_DPATH_M = 1.1
 RADAR_ONLY_MOVING_MID_DPATH_M = 0.9
 RADAR_ONLY_MOVING_FAR_DPATH_M = 0.75
@@ -150,18 +247,21 @@ def _first(values: Any, fallback: float = 0.0) -> float:
     return fallback
 
 
+def _normalized_source(source: Any, track_id: int) -> str:
+  # radarSource is authoritative in live car.RadarData. Track IDs are local to
+  # each vehicle interface, so a numeric range used by Hyundai corner radar
+  # can also be reached by another brand's monotonically allocated front
+  # tracks (for example Volkswagen). Legacy-log ID recovery belongs in the
+  # brand-aware replay adapter, not the production radar path.
+  del track_id
+  source = str(source)
+  return source.rsplit(".", 1)[-1]
+
+
 def _source(point: Any) -> str:
-  source = str(getattr(point, "source", getattr(point, "radarSource", "frontRadar")))
-  source = source.rsplit(".", 1)[-1]
+  source = getattr(point, "source", getattr(point, "radarSource", "frontRadar"))
   track_id = int(getattr(point, "track_id", getattr(point, "trackId", -1)))
-  if source == "frontRadar":
-    if 200 <= track_id < 220:
-      return "corner235"
-    if 240 <= track_id < 250:
-      return "corner180"
-    if 300 <= track_id < 412:
-      return "corner430"
-  return source
+  return _normalized_source(source, track_id)
 
 
 def _value(point: Any, snake: str, camel: str, fallback: float = 0.0) -> float:
@@ -568,6 +668,42 @@ def snapshot_radar_points(
   return tuple(snapshots)
 
 
+def snapshot_live_radar_points(
+  points: Iterable[Any],
+  v_ego: float,
+  time_delta_s: float = 0.0,
+) -> tuple[RadarPointSnapshot, ...]:
+  """Copy production car.RadarData points without probing absent aliases.
+
+  Cap'n Proto field lookup is unusually expensive when the requested field is
+  absent. The generic adapter above intentionally supports snake_case replay
+  objects, but its fallback lookups dominate the production RadarD CPU budget.
+  liveTracks always uses the camelCase car.RadarData schema, so read it directly.
+  """
+  snapshots = []
+  for point in points:
+    if not bool(point.measured):
+      continue
+    track_id = int(point.trackId)
+    v_rel = _finite(point.vRel)
+    yv_rel = _finite(point.yvRel)
+    snapshots.append(RadarPointSnapshot(
+      track_id=track_id,
+      source=_normalized_source(point.radarSource, track_id),
+      d_rel=_finite(point.dRel) + v_rel * time_delta_s,
+      y_rel=_finite(point.yRel) + yv_rel * time_delta_s,
+      v_rel=v_rel,
+      a_rel=_finite(point.aRel),
+      yv_rel=yv_rel,
+      v_lead=float(v_ego) + v_rel,
+      a_lead=_finite(point.aLead),
+      j_lead=_finite(point.jLead),
+      measured=True,
+      radar_track_state=int(_finite(point.trackState)),
+    ))
+  return tuple(snapshots)
+
+
 def select_primary_radar_points(
   points: Iterable[RadarPointSnapshot],
   enable_radar_tracks: int,
@@ -586,7 +722,9 @@ def select_primary_radar_points(
     return ()
   if enable_radar_tracks <= 0:
     return scc
-  if enable_radar_tracks >= 2:
+  if enable_radar_tracks >= 3:
+    return front + scc
+  if enable_radar_tracks == 2:
     return front + tuple(
       point for point in scc
       if point.v_lead < LOW_SPEED_SCC_MAX_VLEAD_MPS
@@ -599,6 +737,13 @@ def select_dpath_primary_radar_points(
   enable_radar_tracks: int,
 ) -> tuple[RadarPointSnapshot, ...]:
   """Apply the configured front/SCC primary-source policy."""
+  if enable_radar_tracks == 3:
+    # Mode 3 first tries only the front-radar/vision association. The
+    # controller uses SCC unconditionally if that association fails.
+    return tuple(
+      point for point in points
+      if point.source == "frontRadar" and point.d_rel > 0.2
+    )
   return select_primary_radar_points(
     points, enable_radar_tracks,
   )
@@ -631,13 +776,30 @@ def select_dpath_fallback_radar_points(
 
 def vision_only_lead_allowed(
   enable_radar_tracks: int,
-  *,
-  side_cutin_supported: bool = False,
 ) -> bool:
-  """Allow blue vision leads only in pure vision or a side CUT-IN."""
-  return (
-    enable_radar_tracks <= VISION_ONLY_RADAR_TRACK_MODE
-    or side_cutin_supported
+  """Keep model lead zero when vision-only/SCC-only has no measured object."""
+  return enable_radar_tracks <= 0
+
+
+def unconditional_scc_match(
+  points: Iterable[RadarPointSnapshot],
+) -> VisionRadarMatch | None:
+  """Return the nearest valid SCC object without vision or lateral matching."""
+  point = min(
+    (
+      point for point in points
+      if point.source == "scc" and point.measured and point.d_rel > 0.2
+    ),
+    key=lambda candidate: candidate.d_rel,
+    default=None,
+  )
+  if point is None:
+    return None
+  return VisionRadarMatch(
+    point=replace(point, y_rel=0.0, yv_rel=0.0),
+    probability=0.0,
+    score=1.0,
+    d_path=0.0,
   )
 
 
@@ -664,23 +826,50 @@ def vision_lead_from_model(model: Any) -> VisionLead | None:
   )
 
 
+@dataclass(frozen=True)
+class _RadarPositionEvidence:
+  since_s: float
+  time_s: float
+  point: RadarPointSnapshot
+  anchor_frames: int = 0
+  anchor_time_s: float | None = None
+  position_since_s: float | None = None
+  position_frames: int = 0
+
+
 class VisionRadarMatcher:
   """Match vision/radar leads and confirm no-vision moving radar leads."""
 
   def __init__(self) -> None:
+    self._closing_range_history: dict[tuple[str, int], tuple[float, float, RadarPointSnapshot]] = {}
+    self.closing_range_match: VisionRadarMatch | None = None
     self.last_identity: tuple[str, int] | None = None
     self.low_probability_hold_frames = 0
+    # fresh stationary-class tracks 3..40 m short of this are left to _match_stationary this frame (-inf: none)
+    self._fresh_stationary_shield_d_rel = -math.inf
+    self._match_time_s: float | None = None
+    self._vision_previous: tuple[float, VisionLead] | None = None
+    self._vision_continuous_frames = 0
+    self._moving_selected: tuple[float, RadarPointSnapshot] | None = None  # last point _match_moving returned
     self.stationary_identity: tuple[str, int] | None = None
     self._stationary_pending_identity: tuple[str, int] | None = None
     self._stationary_pending_since_s: float | None = None
     self._stationary_pending_vision_support_frames = 0
+    self._stationary_pending_last_support_time_s: float | None = None
     self._stationary_last_point: RadarPointSnapshot | None = None
     self._stationary_last_time_s: float | None = None
     self._stationary_seed_probability = 0.0
     self._stationary_seed_score = 0.0
     self._stationary_path_outlier_since_s: float | None = None
+    self._stationary_front_departure_since_s: float | None = None
     self._observed_since_s: dict[tuple[str, int], float] = {}
     self._observed_last_s: dict[tuple[str, int], float] = {}
+    self._stationary_front_evidence: dict[tuple[str, int], _RadarPositionEvidence] = {}
+    self._moving_vision_evidence: dict[tuple[str, int], _RadarPositionEvidence] = {}
+    self._corner_motion_history: dict[
+      tuple[str, int], deque[tuple[float, RadarPointSnapshot]]
+    ] = {}
+    self._corner_motion_unreliable_until: dict[tuple[str, int], float] = {}
     self._stationary_corner_supported = False
     self._stationary_weak_pair_identity: (
       tuple[int, str, int] | None
@@ -691,14 +880,14 @@ class VisionRadarMatcher:
       tuple[str, int] | None
     ) = None
     self._stationary_closer_challenger_since_s: float | None = None
+    self._close_xyv_since_s: float | None = None
+    self._close_xyv_previous: tuple[int, RadarPointSnapshot, float] | None = None
     self._stationary_closer_challenger_last_point: (
       RadarPointSnapshot | None
     ) = None
     self._stationary_closer_challenger_last_time_s: float | None = None
     self._vision_fallback: VisionLead | None = None
     self._vision_fallback_hold_frames = 0
-    self._vision_dpath_history: list[tuple[float, float]] = []
-    self._vision_only_side_cutin_supported = False
     self.radar_only_moving_identity: tuple[str, int] | None = None
     self._radar_only_moving_pending_identity: (
       tuple[str, int] | None
@@ -727,6 +916,8 @@ class VisionRadarMatcher:
     self._rejected_radar_only_moving_last_time_s: float | None = None
 
   def reset(self) -> None:
+    self._closing_range_history.clear()
+    self.closing_range_match = None
     self._reset_moving()
     self._reset_stationary()
     self._reset_radar_only_moving()
@@ -734,8 +925,10 @@ class VisionRadarMatcher:
     self._reset_rejected_radar_only_moving()
     self._vision_fallback = None
     self._vision_fallback_hold_frames = 0
-    self._vision_dpath_history.clear()
-    self._vision_only_side_cutin_supported = False
+    self._stationary_front_evidence.clear()
+    self._moving_vision_evidence.clear()
+    self._corner_motion_history.clear()
+    self._corner_motion_unreliable_until.clear()
 
   def _reset_moving(self) -> None:
     self.last_identity = None
@@ -746,15 +939,19 @@ class VisionRadarMatcher:
     self._stationary_pending_identity = None
     self._stationary_pending_since_s = None
     self._stationary_pending_vision_support_frames = 0
+    self._stationary_pending_last_support_time_s = None
     self._stationary_last_point = None
     self._stationary_last_time_s = None
     self._stationary_seed_probability = 0.0
     self._stationary_seed_score = 0.0
     self._stationary_path_outlier_since_s = None
+    self._stationary_front_departure_since_s = None
     self._stationary_corner_supported = False
     self._stationary_weak_pair_identity = None
     self._stationary_weak_pair_last_vision_time_s = None
     self._stationary_pending_weak_pair_supported = False
+    self._close_xyv_previous = None
+    self._close_xyv_since_s = None
     self._reset_stationary_closer_challenger()
 
   def _reset_stationary_closer_challenger(self) -> None:
@@ -902,81 +1099,8 @@ class VisionRadarMatcher:
     return self._vision_fallback
 
   @property
-  def vision_only_side_cutin_supported(self) -> bool:
-    return self._vision_only_side_cutin_supported
-
-  def _update_vision_side_cutin(
-    self,
-    vision: VisionLead | None,
-    path: Sequence[tuple[float, float]],
-    time_s: float | None,
-  ) -> None:
-    if (
-      vision is None
-      or time_s is None
-      or not math.isfinite(time_s)
-    ):
-      self._vision_dpath_history.clear()
-      self._vision_only_side_cutin_supported = False
-      return
-
-    holding_supported_cutin = (
-      self._vision_only_side_cutin_supported
-      and self._vision_fallback is not None
-    )
-    if (
-      vision.probability < VISION_LEAD_MIN_PROB
-      and not holding_supported_cutin
-    ):
-      self._vision_dpath_history.clear()
-      self._vision_only_side_cutin_supported = False
-      return
-
-    d_path = project_to_model_path(
-      path, vision.d_rel, vision.y_rel,
-    ).d_path
-    if (
-      self._vision_only_side_cutin_supported
-      and self._vision_fallback is not None
-      and abs(d_path) <= VISION_ONLY_CUTIN_MAX_CURRENT_DPATH_M
-    ):
-      return
-    if vision.probability < VISION_LEAD_MIN_PROB:
-      self._vision_dpath_history.clear()
-      self._vision_only_side_cutin_supported = False
-      return
-
-    self._vision_dpath_history.append((time_s, d_path))
-    self._vision_dpath_history = [
-      sample
-      for sample in self._vision_dpath_history
-      if time_s - sample[0] <= VISION_ONLY_CUTIN_HISTORY_S
-    ]
-    history = self._vision_dpath_history
-    if (
-      len(history) < 2
-      or time_s - history[0][0] < VISION_ONLY_CUTIN_MIN_HISTORY_S
-      or abs(history[0][1]) < VISION_ONLY_CUTIN_MIN_START_DPATH_M
-      or abs(d_path) > VISION_ONLY_CUTIN_MAX_CURRENT_DPATH_M
-      or abs(history[0][1]) - abs(d_path)
-      < VISION_ONLY_CUTIN_MIN_INWARD_TRAVEL_M
-    ):
-      self._vision_only_side_cutin_supported = False
-      return
-
-    inward_steps = 0
-    comparable_steps = 0
-    for previous, current in zip(history, history[1:], strict=False):
-      if previous[1] * current[1] < 0.0:
-        continue
-      comparable_steps += 1
-      if abs(current[1]) <= abs(previous[1]) + 0.03:
-        inward_steps += 1
-    self._vision_only_side_cutin_supported = (
-      comparable_steps > 0
-      and inward_steps / comparable_steps
-      >= VISION_ONLY_CUTIN_MIN_INWARD_RATIO
-    )
+  def stationary_corner_supported(self) -> bool:
+    return self._stationary_corner_supported
 
   @staticmethod
   def _identity(point: RadarPointSnapshot) -> tuple[str, int]:
@@ -1043,6 +1167,10 @@ class VisionRadarMatcher:
         continue
       if point.source != "frontRadar":
         continue
+      # A stationary reflector can be central, high quality, and continuously
+      # measured for seconds. None of those observations confirms a vehicle.
+      # Fresh front points enter below only when a central corner return can
+      # corroborate them; established cross-sensor handoffs remain eligible.
       if self._stationary_cross_source_continuous(point, time_s):
         projection_points.append(point)
     return tuple(projection_points)
@@ -1164,6 +1292,8 @@ class VisionRadarMatcher:
   def _stationary_vision_cross_source_position_cost(
     vision: VisionLead | None,
     front: RadarPointSnapshot,
+    *,
+    distance_scale: float = 1.0,
   ) -> float | None:
     if (
       vision is None
@@ -1181,6 +1311,7 @@ class VisionRadarMatcher:
         ),
       ),
     )
+    distance_gate *= distance_scale
     lateral_gate = max(2.0, min(4.0, abs(vision.y_std) * 3.0))
     distance_error = abs(front.d_rel - vision.d_rel)
     lateral_error = abs(front.y_rel - vision.y_rel)
@@ -1199,6 +1330,9 @@ class VisionRadarMatcher:
         float,
       ]
     ],
+    *,
+    yaw_rate_rad_s: float = 0.0,
+    preferred_identity: tuple[str, int] | None = None,
   ) -> tuple[
     tuple[RadarPointSnapshot, float, float, RadarPointSnapshot], ...
   ]:
@@ -1222,7 +1356,26 @@ class VisionRadarMatcher:
         or abs(front.v_lead - vision.velocity)
         > STATIONARY_MAX_VISION_SPEED_DELTA_MPS
       ):
-        continue
+        # Preserve the ordinary pair path for sources without native quality.
+        # Expanding longitudinal uncertainty needs tight visual lateral support.
+        # On a bend even two radars can agree on the same adjacent vehicle;
+        # preserve the ordinary gates once the existing turn guard is active.
+        if (
+          front.radar_track_state < STATIONARY_RADAR_ONLY_FRONT_MIN_TRACK_STATE
+          or abs(yaw_rate_rad_s) >= STATIONARY_TURN_FRONT_MIN_ABS_YAW_RATE_RAD_S
+          or (preferred_identity is not None and preferred_identity != (front.source, front.track_id))
+          or abs(front.y_rel - vision.y_rel) > STATIONARY_PAIRED_VISION_MAX_YREL_ERROR_M
+          or abs(front.v_lead - vision.velocity)
+          > STATIONARY_PAIRED_VISION_MAX_SPEED_DELTA_MPS
+        ):
+          continue
+        position_cost = (
+          VisionRadarMatcher._stationary_vision_cross_source_position_cost(
+            vision, front, distance_scale=STATIONARY_PAIRED_VISION_DISTANCE_SCALE,
+          )
+        )
+        if position_cost is None:
+          continue
       cost = (
         position_cost
         + abs(front.d_rel - corner.d_rel)
@@ -1287,6 +1440,137 @@ class VisionRadarMatcher:
       time_s,
     )
 
+  def _stationary_corner_slot_continuous(
+    self,
+    point: RadarPointSnapshot,
+    time_s: float,
+  ) -> bool:
+    previous = self._stationary_last_point
+    previous_time_s = self._stationary_last_time_s
+    return (
+      previous is not None
+      and previous_time_s is not None
+      and point.source.startswith("corner")
+      and point.source == previous.source
+      and self._identity(point) != self._identity(previous)
+      and abs(point.v_lead) <= STATIONARY_HELD_CORNER_MAX_ABS_VLEAD_MPS
+      and self._stationary_position_continuous(
+        previous,
+        previous_time_s,
+        point,
+        time_s,
+      )
+    )
+
+  def _stationary_measurement_dropout_hold(
+    self,
+    vision: VisionLead | None,
+    support_points: Sequence[RadarPointSnapshot],
+    path: Sequence[tuple[float, float]],
+    time_s: float,
+  ) -> VisionRadarMatch | None:
+    previous = self._stationary_last_point
+    previous_time_s = self._stationary_last_time_s
+    if (
+      self.stationary_identity is None
+      or previous is None
+      or previous_time_s is None
+    ):
+      return None
+    dt = time_s - previous_time_s
+    if not 0.0 < dt <= STATIONARY_MEASUREMENT_DROPOUT_HOLD_S:
+      return None
+    predicted = replace(
+      previous,
+      d_rel=previous.d_rel + previous.v_rel * dt,
+      y_rel=previous.y_rel + previous.yv_rel * dt,
+      measured=False,
+    )
+    strong_vision = (
+      vision is not None
+      and vision.probability >= STATIONARY_VISION_MIN_PROB
+    )
+    vision_supported = (
+      strong_vision
+      and vision is not None
+      and self._stationary_vision_cross_source_position_cost(
+        vision, predicted,
+      ) is not None
+    )
+    corner_supported = (
+      not strong_vision
+      and previous.source in PRIMARY_RADAR_SOURCES
+      and any(
+        point.measured
+        and point.source.startswith("corner")
+        and _front_kinematic_hold_compatible(point, predicted)
+        for point in support_points
+      )
+    )
+    if not vision_supported and not corner_supported:
+      return None
+    d_path = project_to_model_path(
+      path, predicted.d_rel, predicted.y_rel,
+    ).d_path
+    if abs(d_path) > STATIONARY_HELD_MAX_DPATH_M:
+      return None
+    return VisionRadarMatch(
+      point=predicted,
+      probability=(
+        vision.probability
+        if vision is not None
+        else self._stationary_seed_probability
+      ),
+      score=max(0.0, 1.0 - self._stationary_seed_score),
+      d_path=d_path,
+    )
+
+  def _stationary_pending_measurement_hold(
+    self,
+    points: Sequence[RadarPointSnapshot],
+    path: Sequence[tuple[float, float]],
+    time_s: float,
+    allowed_output_sources: frozenset[str] | None,
+  ) -> tuple[RadarPointSnapshot, float, float] | None:
+    """Bridge a brief vision-support gap without losing physical dwell."""
+    identity = self._stationary_pending_identity
+    previous = self._stationary_last_point
+    previous_time_s = self._stationary_last_time_s
+    support_time_s = self._stationary_pending_last_support_time_s
+    if (
+      identity is None
+      or previous is None
+      or previous_time_s is None
+      or support_time_s is None
+      or self._stationary_seed_probability < STATIONARY_VISION_MIN_PROB
+      or not 0.0 < time_s - support_time_s
+      <= STATIONARY_MEASUREMENT_DROPOUT_HOLD_S
+    ):
+      return None
+    for point in points:
+      if (
+        self._identity(point) != identity
+        or point.source != "frontRadar"
+        or (
+          allowed_output_sources is not None
+          and point.source not in allowed_output_sources
+        )
+        or not point.measured
+        or point.radar_track_state < 2
+        or not 0.5 < point.d_rel < 180.0
+        or abs(point.v_lead) > STATIONARY_MAX_ABS_VLEAD_MPS
+        or not self._stationary_position_continuous(
+          previous, previous_time_s, point, time_s,
+        )
+      ):
+        continue
+      d_path = project_to_model_path(
+        path, point.d_rel, point.y_rel,
+      ).d_path
+      if abs(d_path) <= STATIONARY_HELD_FRONT_NO_VISION_MAX_DPATH_M:
+        return point, d_path, self._stationary_seed_score
+    return None
+
   @staticmethod
   def _stationary_vision_cost(
     vision: VisionLead,
@@ -1334,7 +1618,7 @@ class VisionRadarMatcher:
     )
     lateral_gate = max(2.0, min(4.0, abs(vision.y_std) * 3.0))
     distance_error = abs(point.d_rel - vision.d_rel)
-    lateral_error = abs(point.y_rel - vision.y_rel)
+    lateral_error = 0.0 if point.source == "scc" else abs(point.y_rel - vision.y_rel)
     if distance_error > distance_gate or lateral_error > lateral_gate:
       return None
     return (
@@ -1342,22 +1626,426 @@ class VisionRadarMatcher:
       + lateral_error / lateral_gate
     )
 
-  @staticmethod
+  def _update_stationary_front_evidence(
+    self,
+    vision: VisionLead | None,
+    points: Sequence[RadarPointSnapshot],
+    path: Sequence[tuple[float, float]],
+    time_s: float | None,
+    yaw_rate_rad_s: float,
+  ) -> None:
+    current: dict[tuple[str, int], _RadarPositionEvidence] = {}
+    if time_s is not None and math.isfinite(time_s):
+      for point in points:
+        if (
+          point.source != "frontRadar" or not point.measured
+          or point.radar_track_state < STATIONARY_FRONT_POSITION_LOCK_MIN_TRACK_STATE
+          or abs(point.v_lead) > STATIONARY_MAX_ABS_VLEAD_MPS
+        ):
+          continue
+        identity = self._identity(point)
+        previous = self._stationary_front_evidence.get(identity)
+        continuous = bool(
+          previous is not None
+          and 0.0 < time_s - previous.time_s <= VISION_CORROBORATED_MAX_OBSERVATION_GAP_S
+          and self._stationary_position_continuous(previous.point, previous.time_s, point, time_s)
+          and abs(point.v_lead - previous.point.v_lead) <= STATIONARY_FRONT_ANCHOR_MAX_SPEED_JUMP_MPS
+        )
+        since_s = previous.since_s if continuous else time_s
+        anchor_frames = 0
+        anchor_time_s = None
+        position_since_s = None
+        position_frames = 0
+        if (
+          vision is not None and vision.probability >= STATIONARY_VISION_MIN_PROB
+          and point.d_rel >= STATIONARY_FRONT_POSITION_LOCK_MIN_DREL_M
+          and abs(point.v_lead) <= STATIONARY_FRONT_ANCHOR_MAX_ABS_VLEAD_MPS
+          and abs(point.d_rel - vision.d_rel) <= STATIONARY_FRONT_RANGE_MAX_ERROR_M
+          and abs(point.y_rel - vision.y_rel) <= STATIONARY_FRONT_POSITION_LOCK_MAX_YREL_ERROR_M
+          and math.isfinite(yaw_rate_rad_s)
+          and abs(yaw_rate_rad_s) < STATIONARY_TURN_MIN_ABS_YAW_RATE_RAD_S
+          and abs(project_to_model_path(path, point.d_rel, point.y_rel).d_path)
+          <= STATIONARY_FRONT_ANCHOR_MAX_DPATH_M
+        ):
+          if (
+            continuous and previous.anchor_time_s is not None
+            and time_s - previous.anchor_time_s <= STATIONARY_FRONT_ANCHOR_MAX_AGE_S
+          ):
+            anchor_frames = previous.anchor_frames
+            anchor_time_s = previous.anchor_time_s
+          if abs(point.d_rel - vision.d_rel) <= STATIONARY_FRONT_POSITION_LOCK_MAX_DISTANCE_ERROR_M:
+            anchor_frames = min(anchor_frames + 1, STATIONARY_FRONT_ANCHOR_MIN_FRAMES)
+            anchor_time_s = time_s
+            if vision.probability >= STATIONARY_FRONT_POSITION_HISTORY_MIN_PROB:
+              # A stable radar ID alone does not establish visual identity.
+              # Every sample must keep the tight position/quality gates above.
+              position_continuous = bool(
+                continuous and previous.position_since_s is not None
+                and abs(point.d_rel - previous.point.d_rel
+                        - 0.5 * (point.v_rel + previous.point.v_rel) * (time_s - previous.time_s))
+                <= STATIONARY_FRONT_POSITION_HISTORY_MAX_RANGE_RESIDUAL_M
+              )
+              position_since_s = previous.position_since_s if position_continuous else time_s
+              position_frames = min(previous.position_frames + 1, 6) if position_continuous else 1
+        current[identity] = _RadarPositionEvidence(
+          since_s, time_s, point, anchor_frames, anchor_time_s, position_since_s, position_frames,
+        )
+    self._stationary_front_evidence = current
+
+  def _stationary_front_position_confirmed(
+    self, vision: VisionLead | None, point: RadarPointSnapshot, time_s: float,
+  ) -> bool:
+    evidence = self._stationary_front_evidence.get(self._identity(point))
+    return bool(
+      vision is not None
+      and vision.probability >= STATIONARY_FRONT_POSITION_HISTORY_CONFIRM_PROB
+      and evidence is not None and evidence.time_s == time_s
+      and evidence.position_since_s is not None
+      and time_s - evidence.position_since_s >= STATIONARY_CONFIRMATION_S
+      and evidence.position_frames >= STATIONARY_FRONT_MIN_VISION_SUPPORT_FRAMES
+    )
+
+  def stationary_front_anchor_time(self, point: RadarPointSnapshot, time_s: float) -> float | None:
+    evidence = self._stationary_front_evidence.get(self._identity(point))
+    if (
+      evidence is not None and evidence.time_s == time_s
+      and evidence.anchor_frames >= STATIONARY_FRONT_ANCHOR_MIN_FRAMES
+      and time_s - evidence.since_s >= STATIONARY_FRONT_POSITION_LOCK_MIN_OBSERVED_S
+    ):
+      return evidence.anchor_time_s
+    return None
+
+  def _stationary_anchored_front_cost(
+    self, vision: VisionLead | None, point: RadarPointSnapshot,
+    d_path: float, time_s: float, yaw_rate_rad_s: float,
+  ) -> float | None:
+    if (
+      vision is None or vision.probability < STATIONARY_VISION_MIN_PROB
+      or (
+        self.stationary_front_anchor_time(point, time_s) is None
+        and not self._stationary_front_position_confirmed(vision, point, time_s)
+      )
+      or abs(point.v_lead - vision.velocity) > STATIONARY_FRONT_ANCHOR_MAX_VISION_SPEED_DELTA_MPS
+      or not math.isfinite(vision.v_std) or vision.v_std <= 0.0
+      or abs(point.v_lead - vision.velocity) > STATIONARY_FRONT_ANCHOR_VSTD_SIGMA * vision.v_std
+      or abs(point.d_rel - vision.d_rel) > VISION_RADAR_MAX_DISTANCE_ERROR_M
+      or abs(d_path) > STATIONARY_FRONT_ANCHOR_MAX_DPATH_M
+      or not math.isfinite(yaw_rate_rad_s)
+      or abs(yaw_rate_rad_s) >= STATIONARY_TURN_MIN_ABS_YAW_RATE_RAD_S
+    ):
+      return None
+    return (
+      abs(point.d_rel - vision.d_rel) / VISION_RADAR_MAX_DISTANCE_ERROR_M
+      + abs(point.y_rel - vision.y_rel) / STATIONARY_FRONT_POSITION_LOCK_MAX_YREL_ERROR_M
+      + 0.15 * abs(d_path) / STATIONARY_FRONT_ANCHOR_MAX_DPATH_M
+    )
+
+  def _stationary_held_front_range_limit(
+    self, vision: VisionLead, point: RadarPointSnapshot,
+    path: Sequence[tuple[float, float]], time_s: float,
+  ) -> float:
+    if (
+      self._identity(point) == self.stationary_identity
+      and point.source == "frontRadar" and point.measured
+      and point.radar_track_state >= STATIONARY_FRONT_POSITION_LOCK_MIN_TRACK_STATE
+      and abs(point.v_lead) <= STATIONARY_MAX_ABS_VLEAD_MPS
+      and abs(point.y_rel - vision.y_rel) <= STATIONARY_FRONT_RANGE_MAX_YREL_ERROR_M
+      and self._stationary_last_point is not None and self._stationary_last_time_s is not None
+      and 0.0 < time_s - self._stationary_last_time_s <= VISION_CORROBORATED_MAX_OBSERVATION_GAP_S
+      and self._stationary_position_continuous(self._stationary_last_point, self._stationary_last_time_s, point, time_s)
+      and math.isfinite(vision.x_std) and vision.x_std > 0.0
+      and abs(project_to_model_path(path, point.d_rel, point.y_rel).d_path) <= STATIONARY_FRONT_RANGE_MAX_DPATH_M
+    ):
+      return max(VISION_RADAR_MAX_DISTANCE_ERROR_M, min(
+        STATIONARY_FRONT_RANGE_MAX_ERROR_M,
+        STATIONARY_FRONT_RANGE_XSTD_SIGMA * vision.x_std,
+        STATIONARY_FRONT_RANGE_MAX_FRACTION * vision.d_rel,
+      ))
+    return VISION_RADAR_MAX_DISTANCE_ERROR_M
+
+  def _stationary_front_position_lock_cost(
+    self,
+    vision: VisionLead | None,
+    point: RadarPointSnapshot,
+    d_path: float,
+    time_s: float,
+    yaw_rate_rad_s: float,
+  ) -> float | None:
+    """Recover a far stopped lead when only model velocity is contradictory."""
+    anchored_cost = self._stationary_anchored_front_cost(vision, point, d_path, time_s, yaw_rate_rad_s)
+    if anchored_cost is not None:
+      return anchored_cost
+    observed_since_s = self._observed_since_s.get(self._identity(point))
+    if (
+      vision is None
+      or vision.probability < STATIONARY_VISION_MIN_PROB
+      or point.source != "frontRadar"
+      or not point.measured
+      or point.radar_track_state
+      < STATIONARY_FRONT_POSITION_LOCK_MIN_TRACK_STATE
+      or point.d_rel < STATIONARY_FRONT_POSITION_LOCK_MIN_DREL_M
+      or abs(point.v_lead)
+      > STATIONARY_FRONT_POSITION_LOCK_MAX_ABS_VLEAD_MPS
+      or abs(point.v_lead - vision.velocity)
+      > STATIONARY_FRONT_POSITION_LOCK_MAX_VISION_SPEED_DELTA_MPS
+      or abs(point.d_rel - vision.d_rel)
+      > STATIONARY_FRONT_POSITION_LOCK_MAX_DISTANCE_ERROR_M
+      or abs(point.y_rel - vision.y_rel)
+      > STATIONARY_FRONT_POSITION_LOCK_MAX_YREL_ERROR_M
+      or abs(d_path) > STATIONARY_FRONT_POSITION_LOCK_MAX_DPATH_M
+      or abs(yaw_rate_rad_s)
+      >= STATIONARY_FRONT_POSITION_LOCK_MAX_ABS_YAW_RATE_RAD_S
+      or observed_since_s is None
+      or time_s - observed_since_s
+      < STATIONARY_FRONT_POSITION_LOCK_MIN_OBSERVED_S
+    ):
+      return None
+    return (
+      abs(point.d_rel - vision.d_rel)
+      / STATIONARY_FRONT_POSITION_LOCK_MAX_DISTANCE_ERROR_M
+      + abs(point.y_rel - vision.y_rel)
+      / STATIONARY_FRONT_POSITION_LOCK_MAX_YREL_ERROR_M
+      + 0.15
+      * abs(d_path)
+      / STATIONARY_FRONT_POSITION_LOCK_MAX_DPATH_M
+    )
+
+  def _update_corner_motion_history(
+    self,
+    points: Sequence[RadarPointSnapshot],
+    time_s: float | None,
+  ) -> None:
+    """Keep measured range/velocity evidence independent of visual association."""
+    if time_s is None or not math.isfinite(time_s):
+      self._corner_motion_history.clear()
+      self._corner_motion_unreliable_until.clear()
+      return
+    self._corner_motion_unreliable_until = {
+      identity: until for identity, until in self._corner_motion_unreliable_until.items()
+      if time_s < until <= time_s + STATIONARY_MOVING_CORNER_HISTORY_S
+    }
+    for identity, history in tuple(self._corner_motion_history.items()):
+      if not 0.0 <= time_s - history[-1][0] <= VISION_CORROBORATED_MAX_OBSERVATION_GAP_S:
+        del self._corner_motion_history[identity]
+    for point in points:
+      if (
+        not point.source.startswith("corner") or not point.measured
+        or not 0.5 < point.d_rel < 180.0 or not math.isfinite(point.v_rel)
+      ):
+        continue
+      history = self._corner_motion_history.setdefault(self._identity(point), deque())
+      if history:
+        previous_time, previous = history[-1]
+        dt = time_s - previous_time
+        if (
+          dt <= 0.0
+          or abs(point.d_rel - (previous.d_rel + previous.v_rel * dt))
+          > STATIONARY_LONGITUDINAL_CONTINUITY_M
+        ):
+          history.clear()
+          self._corner_motion_unreliable_until[self._identity(point)] = time_s + STATIONARY_MOVING_CORNER_HISTORY_S
+      history.append((time_s, point))
+      while len(history) > 2 and time_s - history[1][0] >= STATIONARY_MOVING_CORNER_HISTORY_S:
+        history.popleft()
+
+  def _corner_motion_consistent(self, point: RadarPointSnapshot, time_s: float) -> bool:
+    history = self._corner_motion_history.get(self._identity(point))
+    if not history or history[-1][0] != time_s:
+      return False
+    duration_s = time_s - history[0][0]
+    if duration_s < STATIONARY_MOVING_CORNER_MIN_HISTORY_S:
+      return False
+    integrated_v_rel_m = 0.0
+    previous_time, previous = history[0]
+    for sample_time, sample in history:
+      integrated_v_rel_m += 0.5 * (previous.v_rel + sample.v_rel) * (sample_time - previous_time)
+      previous_time, previous = sample_time, sample
+    observed_delta_m = point.d_rel - history[0][1].d_rel
+    if (
+      abs(observed_delta_m - integrated_v_rel_m) / duration_s
+      > RADAR_ONLY_MOVING_CORNER_MAX_LONGITUDINAL_ERROR_RATE_MPS
+    ):
+      self._corner_motion_unreliable_until[self._identity(point)] = time_s + STATIONARY_MOVING_CORNER_HISTORY_S
+      return False
+    # A range jump must not erase the contradictory history and immediately
+    # rehabilitate the same corner ID with a short, quieter suffix.
+    return time_s >= self._corner_motion_unreliable_until.get(self._identity(point), -math.inf)
+
+  def _stationary_front_moving_vision_conflicts(
+    self,
+    vision: VisionLead | None,
+    points: Sequence[RadarPointSnapshot],
+    path: Sequence[tuple[float, float]],
+    time_s: float | None,
+    yaw_rate_rad_s: float = 0.0,
+  ) -> set[tuple[str, int]]:
+    """Do not lend one moving vehicle's vision to a stationary reflection."""
+    if (
+      vision is None
+      or vision.probability < STATIONARY_VISION_MIN_PROB
+      or time_s is None
+      or not math.isfinite(time_s)
+    ):
+      self._moving_vision_evidence.clear()
+      return set()
+    # At queue speeds a stopped reflection and the real moving lead can be
+    # separated by less than the broad 6 m/s stationary tolerance. Consider
+    # that disagreement only with precise close-range vision; below, require
+    # a separate continuously observed moving radar target to corroborate it.
+    low_speed_conflicts = {
+      self._identity(point) for point in points
+      if point.source == "frontRadar"
+      and abs(point.v_lead) <= STATIONARY_MAX_ABS_VLEAD_MPS
+      and point.d_rel < STATIONARY_FRONT_POSITION_LOCK_MIN_DREL_M
+      and vision.probability >= VISION_RADAR_FAR_MIN_SEED_PROB
+      and abs(point.v_lead - vision.velocity) > max(
+        STATIONARY_MOVING_VISION_MAX_SPEED_ERROR_MPS, 3.0 * abs(vision.v_std),
+      )
+    }
+    stationary_fronts = tuple(
+      point for point in points
+      if point.source == "frontRadar"
+      and abs(point.v_lead) <= STATIONARY_MAX_ABS_VLEAD_MPS
+      and (
+        abs(point.v_lead - vision.velocity) > STATIONARY_MOVING_VISION_MIN_SPEED_DELTA_MPS
+        or self._identity(point) in low_speed_conflicts
+      )
+    )
+    if not stationary_fronts:
+      self._moving_vision_evidence.clear()
+      return set()
+    independently_supported = {
+      self._identity(front)
+      for front, _, _, _ in self._stationary_front_corner_pairs(points, path)
+    }
+    # The broad stationary speed tolerance protects distant stopped vehicles
+    # whose model velocity converges late. At close range it can instead lend
+    # a moving car's vision to a stationary reflector as their ranges cross.
+    # Require independent physical support for that contradictory association,
+    # including pending/held identities; a good position score is insufficient.
+    near_velocity_conflicts = {
+      self._identity(point) for point in stationary_fronts
+      if point.d_rel < STATIONARY_FRONT_POSITION_LOCK_MIN_DREL_M
+      and vision.probability >= VISION_RADAR_FAR_MIN_SEED_PROB
+      and abs(point.v_lead - vision.velocity) > max(
+        STATIONARY_MOVING_VISION_MIN_SPEED_DELTA_MPS,
+        min(STATIONARY_MAX_VISION_SPEED_DELTA_MPS, 3.0 * abs(vision.v_std)),
+      )
+      and self._identity(point) not in independently_supported
+    }
+    moving_support = tuple(
+      point for point in points if point.measured
+      # A noisy corner range may happen to agree with model speed for a few
+      # frames. It cannot veto a slow front without consistent measured motion.
+      and (not point.source.startswith("corner") or self._corner_motion_consistent(point, time_s))
+      and 0.5 < point.d_rel < 180.0
+      and (point.source in PRIMARY_RADAR_SOURCES or point.source.startswith("corner"))
+      and point.v_lead > STATIONARY_MAX_ABS_VLEAD_MPS
+      and abs(point.v_lead - vision.velocity)
+      <= STATIONARY_MOVING_VISION_MAX_SPEED_ERROR_MPS
+      and abs(point.d_rel - vision.d_rel) <= VISION_RADAR_MAX_DISTANCE_ERROR_M
+      and abs(point.y_rel - vision.y_rel) <= STATIONARY_MOVING_VISION_MAX_YREL_ERROR_M
+      and time_s - self._observed_since_s.get(self._identity(point), time_s)
+      >= VISION_CORROBORATED_MIN_OBSERVED_S
+      and abs(project_to_model_path(path, point.d_rel, point.y_rel).d_path)
+      <= VISION_MATCH_FRESH_MAX_DPATH_M
+    )
+    evidence: dict[tuple[str, int], _RadarPositionEvidence] = {}
+    for point in moving_support:
+      identity = self._identity(point)
+      previous = self._moving_vision_evidence.get(identity)
+      since_s = time_s
+      if previous is not None:
+        dt = time_s - previous.time_s
+        if (
+          0.0 < dt <= STATIONARY_MEASUREMENT_DROPOUT_HOLD_S
+          and abs(point.d_rel - (previous.point.d_rel + previous.point.v_rel * dt)) <= STATIONARY_LONGITUDINAL_CONTINUITY_M
+          and abs(point.y_rel - (previous.point.y_rel + previous.point.yv_rel * dt)) <= STATIONARY_VISION_CROSS_SOURCE_MAX_YREL_M
+          and abs(point.v_lead - previous.point.v_lead) <= 3.0
+        ):
+          since_s = previous.since_s
+      evidence[identity] = _RadarPositionEvidence(since_s, time_s, point)
+    self._moving_vision_evidence = evidence
+    if not moving_support:
+      return near_velocity_conflicts
+    # A measured moving front/SCC keeps the immediate veto. For a stationary
+    # front with repeated tight visual anchors, a corner must keep agreeing
+    # with vision while moving continuously; a single noisy corner sample
+    # cannot erase that stronger position history.
+    continuous_moving_support = any(
+      item.point.source in PRIMARY_RADAR_SOURCES
+      or time_s - item.since_s >= STATIONARY_MOVING_CORNER_CONFIRMATION_S
+      for item in evidence.values()
+    )
+    return near_velocity_conflicts | {
+      self._identity(point) for point in stationary_fronts
+      if self._identity(point) not in independently_supported
+      and (
+        abs(point.v_lead - vision.velocity) > STATIONARY_MOVING_VISION_MIN_SPEED_DELTA_MPS
+        or (self._identity(point) in low_speed_conflicts and continuous_moving_support)
+      )
+      and (
+        continuous_moving_support
+        or self._stationary_anchored_front_cost(
+          vision, point, project_to_model_path(path, point.d_rel, point.y_rel).d_path,
+          time_s, yaw_rate_rad_s,
+        ) is None
+      )
+    }
+
   def _stationary_radar_only_support(
+    self,
     candidates: Sequence[
       tuple[RadarPointSnapshot, float]
     ],
+    yaw_rate_rad_s: float,
   ) -> list[tuple[RadarPointSnapshot, float, float]]:
-    """Trust only a central corner/SCC; cross-source support only ranks it."""
+    """Require independent corner support for a fresh no-vision front lead."""
     front = tuple(
       candidate
       for candidate in candidates
       if candidate[0].source == "frontRadar"
     )
+    central_corners = tuple(
+      point for point, d_path in candidates
+      if point.source.startswith("corner")
+      and point.measured
+      and abs(d_path) <= STATIONARY_RADAR_ONLY_CORNER_MAX_DPATH_M
+    )
     supported: list[
       tuple[RadarPointSnapshot, float, float]
     ] = []
     for point, d_path in candidates:
+      if point.source == "frontRadar":
+        d_path_limit = (
+          STATIONARY_RADAR_ONLY_FRONT_FAR_MAX_DPATH_M
+          if point.d_rel >= STATIONARY_RADAR_ONLY_FRONT_FAR_DREL_M
+          else STATIONARY_RADAR_ONLY_FRONT_NEAR_MAX_DPATH_M
+        )
+        front_quality_valid = bool(
+          point.measured
+          and point.radar_track_state
+          >= STATIONARY_RADAR_ONLY_FRONT_MIN_TRACK_STATE
+          and abs(point.v_lead) <= STATIONARY_MAX_ABS_VLEAD_MPS
+          and abs(d_path) <= d_path_limit
+          and abs(point.y_rel - d_path)
+          <= STATIONARY_RADAR_ONLY_FRONT_MAX_PATH_Y_OFFSET_M
+          and abs(yaw_rate_rad_s)
+          < STATIONARY_RADAR_ONLY_FRONT_MAX_ABS_YAW_RATE_RAD_S
+        )
+        if front_quality_valid and any(
+          self._stationary_cross_source_equivalent(point, corner)
+          for corner in central_corners
+        ):
+          supported.append((
+            point,
+            d_path,
+            point.d_rel / 180.0
+            + 0.05
+            * abs(d_path)
+            / d_path_limit,
+          ))
+        continue
       if point.source == "scc":
         if abs(d_path) <= STATIONARY_RADAR_ONLY_CORNER_MAX_DPATH_M:
           supported.append((
@@ -1390,6 +2078,12 @@ class VisionRadarMatcher:
       # Cross-sensor corroboration confirms that the reflection is physical;
       # it must not move a roadside stationary object onto the ego path.
       if abs(d_path) > STATIONARY_RADAR_ONLY_CORNER_MAX_DPATH_M:
+        continue
+      if (
+        cross_source is None
+        and point.d_rel
+        < STATIONARY_RADAR_ONLY_CORNER_MIN_ACQUISITION_DREL_M
+      ):
         continue
       support_cost = (
         abs(d_path) / STATIONARY_RADAR_ONLY_CORNER_MAX_DPATH_M
@@ -1439,6 +2133,7 @@ class VisionRadarMatcher:
         and abs(point.v_lead) <= STATIONARY_MAX_ABS_VLEAD_MPS
       )
     )
+
     corners = tuple(
       (point, project_to_model_path(path, point.d_rel, point.y_rel).d_path)
       for point in points
@@ -1569,6 +2264,21 @@ class VisionRadarMatcher:
       ),
     ]
 
+  @staticmethod
+  def _stationary_vision_path_compatible(
+    vision_d_path: float,
+    radar_d_path: float,
+    held: bool,
+  ) -> bool:
+    limit = (
+      STATIONARY_HELD_MAX_DPATH_M
+      if held else STATIONARY_FRESH_MAX_DPATH_M
+    )
+    return (
+      abs(vision_d_path) <= limit
+      and abs(vision_d_path - radar_d_path) <= limit
+    )
+
   def _match_stationary(
     self,
     vision: VisionLead | None,
@@ -1577,6 +2287,8 @@ class VisionRadarMatcher:
     time_s: float | None,
     prefer_corner: bool,
     prefer_primary: bool,
+    yaw_rate_rad_s: float,
+    allowed_output_sources: frozenset[str] | None = None,
   ) -> VisionRadarMatch | None:
     if time_s is None or not math.isfinite(time_s):
       self._reset_stationary()
@@ -1584,6 +2296,10 @@ class VisionRadarMatcher:
     strong_vision = (
       vision is not None
       and vision.probability >= STATIONARY_VISION_MIN_PROB
+    )
+    vision_d_path = (
+      project_to_model_path(path, vision.d_rel, vision.y_rel).d_path
+      if strong_vision and vision is not None else None
     )
     point_values = tuple(points)
     needs_cross_source_pair = (
@@ -1607,7 +2323,10 @@ class VisionRadarMatcher:
     }
     cross_source_front_support = (
       self._stationary_vision_cross_source_front_support(
-        vision, front_corner_pairs,
+        vision, front_corner_pairs, yaw_rate_rad_s=yaw_rate_rad_s,
+        # Broader model error must not interrupt another object's confirmation
+        # or replace its held identity. Ordinary association still may hand off.
+        preferred_identity=self.stationary_identity or self._stationary_pending_identity,
       )
     )
     cross_source_front_support_by_identity = {
@@ -1618,8 +2337,25 @@ class VisionRadarMatcher:
       tuple[str, int], float
     ] = {}
     eligible_points: list[RadarPointSnapshot] = []
+    held_identity_present = any(
+      self._identity(point) == self.stationary_identity
+      for point in point_values
+    )
     for point in point_values:
       identity = self._identity(point)
+      continuous_corner_slot = (
+        strong_vision
+        and self.stationary_identity is not None
+        and not held_identity_present
+        and self._stationary_corner_slot_continuous(point, time_s)
+      )
+      held_corner_paired_front = (
+        strong_vision
+        and self._stationary_corner_supported
+        and identity == self.stationary_identity
+        and point.source == "frontRadar"
+        and abs(point.v_lead) <= STATIONARY_MAX_ABS_VLEAD_MPS
+      )
       held_corner_position_cost = (
         self._stationary_vision_cross_source_position_cost(
           vision, point,
@@ -1634,6 +2370,8 @@ class VisionRadarMatcher:
           and abs(point.v_lead)
           <= STATIONARY_HELD_CORNER_MAX_ABS_VLEAD_MPS
         )
+        or continuous_corner_slot
+        or held_corner_paired_front
         else None
       )
       if held_corner_position_cost is not None:
@@ -1654,6 +2392,28 @@ class VisionRadarMatcher:
           ) is not None
         )
       )
+      held_closer_high_quality_front = bool(
+        strong_vision
+        and vision is not None
+        and identity == self.stationary_identity
+        and point.source == "frontRadar"
+        and point.measured
+        and point.radar_track_state
+        >= STATIONARY_RADAR_ONLY_FRONT_MIN_TRACK_STATE
+        and point.d_rel < vision.d_rel
+        and abs(point.v_lead) <= STATIONARY_MAX_ABS_VLEAD_MPS
+        and abs(point.v_lead - vision.velocity)
+        <= STATIONARY_MAX_VISION_SPEED_DELTA_MPS
+        and abs(project_to_model_path(
+          path, point.d_rel, point.y_rel,
+        ).d_path) <= (
+          STATIONARY_RADAR_ONLY_FRONT_FAR_MAX_DPATH_M
+          if point.d_rel >= STATIONARY_RADAR_ONLY_FRONT_FAR_DREL_M
+          else STATIONARY_RADAR_ONLY_HELD_MAX_DPATH_M
+        )
+        and abs(yaw_rate_rad_s)
+        < STATIONARY_RADAR_ONLY_FRONT_MAX_ABS_YAW_RATE_RAD_S
+      )
       if (
         not 0.5 < point.d_rel < 180.0
         or (
@@ -1666,10 +2426,11 @@ class VisionRadarMatcher:
         strong_vision
         and vision is not None
         and abs(point.d_rel - vision.d_rel)
-        > VISION_RADAR_MAX_DISTANCE_ERROR_M
+        > self._stationary_held_front_range_limit(vision, point, path, time_s)
         and identity not in held_corner_vision_position_cost
         and identity not in cross_source_front_support_by_identity
         and not retained_cross_source_pair
+        and not held_closer_high_quality_front
       ):
         # A confident visual range that has separated from the held radar
         # object terminates that radar identity. Radar modes suppress the
@@ -1698,7 +2459,7 @@ class VisionRadarMatcher:
       if identity == self.stationary_identity:
         if (
           point.source == "frontRadar"
-          and not strong_vision
+          and not strong_vision_support
           and not self._stationary_corner_supported
         ):
           # A weak visual seed can otherwise keep a roadside front-radar
@@ -1706,7 +2467,9 @@ class VisionRadarMatcher:
           # Preserve centered stopped leads, but require renewed vision (or
           # independent corner support) for an offset front-only identity.
           maximum_d_path = (
-            STATIONARY_HELD_FRONT_NO_VISION_MAX_DPATH_M
+            STATIONARY_RADAR_ONLY_FRONT_FAR_MAX_DPATH_M
+            if point.d_rel >= STATIONARY_RADAR_ONLY_FRONT_FAR_DREL_M
+            else STATIONARY_RADAR_ONLY_HELD_MAX_DPATH_M
           )
         else:
           maximum_d_path = (
@@ -1745,8 +2508,9 @@ class VisionRadarMatcher:
       for point in self._stationary_radar_only_corroborating_front_points(
         eligible_points, candidate_values,
       ):
-        # A fresh no-vision front point cannot become stationary leadOne. Its
-        # exact projection is needed only to rank a central corner return.
+        # Project only front points near a measured central corner. Admission
+        # still requires the same object's range, lateral position, and speed
+        # to agree throughout stationary confirmation.
         append_projected_candidate(point)
     if (
       prefer_corner
@@ -1769,11 +2533,47 @@ class VisionRadarMatcher:
     ] = []
     if strong_vision:
       for point, d_path in candidate_values:
+        identity = self._identity(point)
+        if (
+          vision_d_path is None
+          or not self._stationary_vision_path_compatible(
+            vision_d_path,
+            d_path,
+            identity == self.stationary_identity,
+          )
+        ):
+          continue
+        # On a bend, ego rotation can sweep a stationary divider or roadside
+        # return through the model path. Do not let that lone front return
+        # borrow a clearly moving visual lead unless their raw lateral
+        # positions also agree tightly. Straight-road stationary acquisition
+        # and independently paired front/corner support keep the broad speed
+        # tolerance needed while a real lead slows.
+        turn_fast_vision_lateral_mismatch = (
+          vision is not None
+          and point.source == "frontRadar"
+          and identity not in cross_source_front_support_by_identity
+          and abs(yaw_rate_rad_s)
+          >= STATIONARY_TURN_FRONT_MIN_ABS_YAW_RATE_RAD_S
+          and abs(point.v_lead - vision.velocity)
+          > STATIONARY_TURN_FRONT_FAST_VISION_SPEED_DELTA_MPS
+          and abs(point.y_rel - vision.y_rel)
+          > STATIONARY_TURN_FRONT_FAST_VISION_MAX_YREL_ERROR_M
+        )
+        if turn_fast_vision_lateral_mismatch:
+          continue
         cost = self._stationary_vision_cost(
           vision, point, d_path, prefer_corner,
         )
         if cost is None:
-          identity = self._identity(point)
+          cost = self._stationary_front_position_lock_cost(
+            vision,
+            point,
+            d_path,
+            time_s,
+            yaw_rate_rad_s,
+          )
+        if cost is None:
           held_position_cost = held_corner_vision_position_cost.get(
             identity,
           )
@@ -1793,6 +2593,7 @@ class VisionRadarMatcher:
     else:
       supported = self._stationary_radar_only_support(
         candidate_values,
+        yaw_rate_rad_s,
       )
       weak_pair_supported = self._stationary_weak_vision_pair_support(
         vision,
@@ -1802,7 +2603,7 @@ class VisionRadarMatcher:
       )
       if weak_pair_supported:
         supported = weak_pair_supported
-      if not weak_pair_supported and any(
+      if not prefer_primary and not weak_pair_supported and any(
         point.source.startswith("corner")
         for point, _, _ in supported
       ):
@@ -1811,13 +2612,26 @@ class VisionRadarMatcher:
           for candidate in supported
           if candidate[0].source.startswith("corner")
         ]
-    corner_supported = any(
-      point.source.startswith("corner")
-      for point, _, _ in supported
-    ) or any(
-      self._identity(point) in cross_source_front_support_by_identity
-      for point, _, _ in supported
-    )
+    corner_supported_identities = {
+      self._identity(point) for point, _, _ in supported
+      if point.source.startswith("corner")
+      or (
+        point.source == "frontRadar"
+        and (
+          not strong_vision  # Radar-only front support already requires its own corner.
+          or self._identity(point) in front_corner_pair_identities
+        )
+      )
+    }
+    if allowed_output_sources is not None:
+      candidate_values = [
+        candidate for candidate in candidate_values
+        if candidate[0].source in allowed_output_sources
+      ]
+      supported = [
+        candidate for candidate in supported
+        if candidate[0].source in allowed_output_sources
+      ]
     if (
       prefer_primary
       and supported
@@ -1834,8 +2648,11 @@ class VisionRadarMatcher:
       ]
 
     selected: tuple[RadarPointSnapshot, float, float] | None = None
+    pending_measurement_hold: (
+      tuple[RadarPointSnapshot, float, float] | None
+    ) = None
     if self.stationary_identity is not None:
-      if corner_supported:
+      if self.stationary_identity in corner_supported_identities:
         self._stationary_corner_supported = True
       supported_with_hold = tuple(
         (
@@ -1887,9 +2704,20 @@ class VisionRadarMatcher:
           default=None,
         )
       if selected is None:
+        dropout_hold = self._stationary_measurement_dropout_hold(
+          vision, point_values, path, time_s,
+        )
+        if dropout_hold is not None:
+          return dropout_hold
         self._reset_stationary()
         return None
     else:
+      pending_measurement_hold = self._stationary_pending_measurement_hold(
+        point_values,
+        path,
+        time_s,
+        allowed_output_sources,
+      )
       if supported:
         selected = min(
           supported,
@@ -1931,13 +2759,22 @@ class VisionRadarMatcher:
           None,
         )
       if selected is None:
-        self._reset_stationary()
-        return None
+        selected = pending_measurement_hold
+        if selected is None:
+          self._reset_stationary()
+          return None
 
       selected_identity = self._identity(selected[0])
+      corner_supported = selected_identity in corner_supported_identities
       selected_has_current_support = any(
         self._identity(point) == selected_identity
         for point, _, _ in supported
+      )
+      pending_measurement_held = bool(
+        not selected_has_current_support
+        and pending_measurement_hold is not None
+        and self._identity(pending_measurement_hold[0])
+        == selected_identity
       )
       radar_only_pending_discontinuous = (
         selected_identity == self._stationary_pending_identity
@@ -1974,8 +2811,10 @@ class VisionRadarMatcher:
         if not carry_vision_supported_handoff:
           self._stationary_pending_since_s = time_s
           self._stationary_pending_vision_support_frames = 0
+          self._stationary_pending_last_support_time_s = None
         if selected_has_current_support:
           self._stationary_pending_vision_support_frames += 1
+          self._stationary_pending_last_support_time_s = time_s
         self._stationary_seed_probability = (
           max(
             self._stationary_seed_probability,
@@ -1999,6 +2838,7 @@ class VisionRadarMatcher:
         )
       elif selected_has_current_support:
         self._stationary_pending_vision_support_frames += 1
+        self._stationary_pending_last_support_time_s = time_s
         if strong_vision and vision is not None:
           self._stationary_seed_probability = max(
             self._stationary_seed_probability,
@@ -2027,8 +2867,14 @@ class VisionRadarMatcher:
       elif (
         not selected[0].source.startswith("corner")
         and not self._stationary_corner_supported
+        and not pending_measurement_held
       ):
-        self._stationary_pending_vision_support_frames = 0
+        # Once the bounded support gap expires, a later visual glimpse must
+        # start its own confirmation dwell. Keeping the old start time while
+        # resetting only the frame count approves three fresh frames in about
+        # 0.10 s after an arbitrarily long unsupported interval.
+        self._reset_stationary()
+        return None
       self._stationary_last_point = selected[0]
       self._stationary_last_time_s = time_s
       required_support_frames = (
@@ -2039,7 +2885,13 @@ class VisionRadarMatcher:
         )
         else STATIONARY_FRONT_MIN_VISION_SUPPORT_FRAMES
       )
-      if (
+      position_confirmed = (
+        self._stationary_front_position_confirmed(vision, selected[0], time_s)
+        and self._stationary_anchored_front_cost(
+          vision, selected[0], selected[1], time_s, yaw_rate_rad_s,
+        ) is not None
+      )
+      if not position_confirmed and (
         self._stationary_pending_since_s is None
         or time_s - self._stationary_pending_since_s
         < (
@@ -2059,6 +2911,43 @@ class VisionRadarMatcher:
       self.stationary_identity = selected_identity
 
     point, d_path, score = selected
+    selected_identity = self._identity(point)
+    if selected_identity != self.stationary_identity:
+      self._stationary_corner_supported = (
+        selected_identity in corner_supported_identities
+        or (
+          self._stationary_corner_supported
+          and self._stationary_cross_source_continuous(point, time_s)
+        )
+      )
+    selected_has_current_vision_support = (
+      strong_vision
+      and any(
+        self._identity(candidate) == selected_identity
+        for candidate, _, _ in supported
+      )
+    )
+    held_front_departing_path = (
+      selected_identity == self.stationary_identity
+      and point.source == "frontRadar"
+      and not selected_has_current_vision_support
+      and abs(d_path) > STATIONARY_HELD_FRONT_DEPARTURE_DPATH_M
+    )
+    if held_front_departing_path:
+      if self._stationary_front_departure_since_s is None:
+        self._stationary_front_departure_since_s = time_s
+      elif (
+        time_s - self._stationary_front_departure_since_s
+        >= STATIONARY_HELD_FRONT_DEPARTURE_CONFIRMATION_S
+      ):
+        # A corroborating corner return proves that the object is real, but
+        # not that it still occupies our path. Once vision no longer supports
+        # the held stopped lead, release a sustained path departure instead
+        # of following the physical object until ego is alongside it.
+        self._reset_stationary()
+        return None
+    else:
+      self._stationary_front_departure_since_s = None
     if (
       strong_vision
       and vision is not None
@@ -2164,10 +3053,15 @@ class VisionRadarMatcher:
       self._radar_only_moving_challenger_since_s = time_s
     self._radar_only_moving_challenger_last_point = challenger[0]
     self._radar_only_moving_challenger_last_time_s = time_s
+    confirmation_s = (
+      RADAR_ONLY_MOVING_TENTATIVE_CONFIRMATION_S
+      if challenger[0].radar_track_state == 1
+      else RADAR_ONLY_MOVING_CONFIRMATION_S
+    )
     if (
       self._radar_only_moving_challenger_since_s is None
       or time_s - self._radar_only_moving_challenger_since_s
-      < RADAR_ONLY_MOVING_CONFIRMATION_S
+      < confirmation_s
     ):
       return None
     return challenger
@@ -2178,7 +3072,7 @@ class VisionRadarMatcher:
     path: Sequence[tuple[float, float]],
     time_s: float | None,
   ) -> VisionRadarMatch | None:
-    """Track a central moving radar lead independently of visual range."""
+    """Acquire a moving lead; retain a continuous front lead through its stop."""
     if time_s is None or not math.isfinite(time_s):
       self._reset_radar_only_moving()
       return None
@@ -2188,10 +3082,32 @@ class VisionRadarMatcher:
       tuple[RadarPointSnapshot, float, float]
     ] = []
     for point in point_values:
+      held_stopping_front = (
+        point.source == "frontRadar"
+        and point.track_id != 0
+        and point.measured
+        and self._identity(point) == self.radar_only_moving_identity
+        and self._radar_only_moving_last_point is not None
+        and self._radar_only_moving_last_time_s is not None
+        and point.v_lead >= RADAR_ONLY_MOVING_HELD_FRONT_MIN_VLEAD_MPS
+        and self._stationary_position_continuous(
+          self._radar_only_moving_last_point,
+          self._radar_only_moving_last_time_s,
+          point,
+          time_s,
+        )
+      )
       if (
         self._radar_only_moving_source_rank(point) > 2
+        # Native tentative tracks can persist with plausible motion (EV9 ID35).
+        # Elapsed time alone must not promote them without vision support.
+        # Keep unknown state 0 for sources that do not report native status.
+        or (point.source == "frontRadar" and point.radar_track_state == 1)
         or not 0.5 < point.d_rel <= RADAR_ONLY_MOVING_MAX_DREL_M
-        or point.v_lead <= RADAR_ONLY_MOVING_MIN_VLEAD_MPS
+        or (
+          point.v_lead <= RADAR_ONLY_MOVING_MIN_VLEAD_MPS
+          and not held_stopping_front
+        )
         or (
           point.d_rel > RADAR_ONLY_MOVING_RECEDING_MAX_DREL_M
           and point.v_rel > RADAR_ONLY_MOVING_RECEDING_VREL_MPS
@@ -2204,11 +3120,31 @@ class VisionRadarMatcher:
       d_path_limit = self._radar_only_moving_dpath_limit(
         point.d_rel,
       )
+      identity = self._identity(point)
+      front_supported = (
+        point.source.startswith("corner")
+        and getattr(
+          prefer_front_radar_kinematics(point, point_values),
+          "kinematics_source",
+          None,
+        ) == "frontRadar"
+      )
+      corner_previously_acquired = identity in (
+        self.radar_only_moving_identity,
+        self._radar_only_moving_pending_identity,
+      )
       if (
         abs(d_path) > d_path_limit
         or abs(d_path - point.y_rel)
         >= RADAR_ONLY_MOVING_MAX_PATH_Y_OFFSET_M
         or self._radar_only_moving_identity_rejected(point, time_s)
+        or (
+          point.source.startswith("corner")
+          and point.d_rel
+          < RADAR_ONLY_MOVING_CORNER_MIN_ACQUISITION_DREL_M
+          and not front_supported
+          and not corner_previously_acquired
+        )
       ):
         continue
       candidates.append((point, d_path, d_path_limit))
@@ -2572,6 +3508,56 @@ class VisionRadarMatcher:
       d_path=d_path,
     )
 
+  def _match_closing_range(self, vision, points, path, time_s, yaw_rate_rad_s):
+    """Qualify a slower measured front despite uncertain visual range/speed.
+
+    Distance times speed is not an urgency metric. Compare the stopped-equivalent
+    obstacles at 2.5 m/s^2 instead, without changing either measurement. This
+    exception cannot replace a closer regular match or a braking visual lead.
+    """
+    self.closing_range_match = None
+    history = {}
+    matches = []
+    if (vision is not None and time_s is not None and math.isfinite(time_s)
+        and math.isfinite(yaw_rate_rad_s) and abs(yaw_rate_rad_s) < 0.05
+        and all(math.isfinite(value) for value in (vision.d_rel, vision.y_rel, vision.velocity,
+                                                 vision.acceleration, vision.probability, vision.x_std))
+        and vision.probability >= 0.6 and vision.acceleration >= -0.5):
+      vision_path = project_to_model_path(path, vision.d_rel, vision.y_rel).d_path
+      for point in points:
+        if not all(math.isfinite(value) for value in (point.d_rel, point.y_rel, point.v_rel, point.v_lead, point.yv_rel)):
+          continue
+        delta = point.d_rel - vision.d_rel
+        limit = min(35.0, 0.4 * vision.d_rel, max(15.0, 2.5 * abs(vision.x_std)))
+        d_path = project_to_model_path(path, point.d_rel, point.y_rel).d_path
+        if (point.source != "frontRadar" or not point.measured or point.radar_track_state < 2
+            or not 40.0 <= point.d_rel <= 150.0 or point.v_rel >= -1.0
+            or not 4.0 < point.v_lead < vision.velocity - 2.0
+            or vision.velocity - point.v_lead > 20.0 or not 0.0 <= delta <= limit
+            or abs(d_path) > 1.5 or abs(vision_path) > 1.0
+            or abs(point.y_rel - vision.y_rel) > 1.25
+            or point.d_rel + point.v_lead ** 2 / 5.0 + 5.0
+            > vision.d_rel + vision.velocity ** 2 / 5.0):
+          continue
+        key = self._identity(point)
+        previous = self._closing_range_history.get(key)
+        since = time_s
+        if previous is not None:
+          start, last, old = previous
+          dt = time_s - last
+          if (0.0 < dt <= 0.15
+              and abs(point.d_rel - old.d_rel - old.v_rel * dt) <= 1.0
+              and abs(point.y_rel - old.y_rel - old.yv_rel * dt) <= 0.5
+              and abs(point.v_lead - old.v_lead) <= 2.0):
+            since = start
+        history[key] = (since, time_s, point)
+        if time_s - since >= 0.25:
+          matches.append(VisionRadarMatch(point, vision.probability, 1.0 - delta / max(limit, 1.0), d_path))
+    self._closing_range_history = history
+    if matches:
+      self.closing_range_match = min(matches, key=lambda match: match.point.d_rel)
+    return self.closing_range_match
+
   def _match_moving(
     self,
     vision: VisionLead | None,
@@ -2616,11 +3602,13 @@ class VisionRadarMatcher:
       held_identity = identity == self.last_identity
       if holding_previous and not held_identity:
         continue
+      if not held_identity and self._fresh_stationary_blocked(point):
+        continue  # stationary acquisition stays with _match_stationary and its confirmation dwell
       if not 0.5 < point.d_rel < 180.0:
         continue
       score = (
         _laplacian(point.d_rel, vision.d_rel, vision.x_std)
-        * _laplacian(point.y_rel, vision.y_rel, vision.y_std)
+        * (1.0 if point.source == "scc" else _laplacian(point.y_rel, vision.y_rel, vision.y_std))
         * _laplacian(point.v_lead, vision.velocity, vision.v_std)
       )
       velocity_error = abs(point.v_lead - vision.velocity)
@@ -2637,7 +3625,7 @@ class VisionRadarMatcher:
             else 0.0
           )
         )
-        or abs(point.y_rel - vision.y_rel) >= 2.0
+        or (point.source != "scc" and abs(point.y_rel - vision.y_rel) >= 2.0)
         or not (
           velocity_error < velocity_tolerance
           or (
@@ -2648,14 +3636,14 @@ class VisionRadarMatcher:
         )
       ):
         continue
-      projection = project_to_model_path(path, point.d_rel, point.y_rel)
-      if abs(projection.d_path) > (
+      d_path = 0.0 if point.source == "scc" else project_to_model_path(path, point.d_rel, point.y_rel).d_path
+      if abs(d_path) > (
         VISION_MATCH_HELD_MAX_DPATH_M
         if held_identity
         else VISION_MATCH_FRESH_MAX_DPATH_M
       ):
         continue
-      candidates.append((point, score, projection.d_path, held_identity))
+      candidates.append((point, score, d_path, held_identity))
     if not candidates:
       self._reset_moving()
       return None
@@ -2680,12 +3668,115 @@ class VisionRadarMatcher:
     self.low_probability_hold_frames = (
       self.low_probability_hold_frames + 1 if holding_previous else 0
     )
+    if self._match_time_s is not None:
+      self._moving_selected = (self._match_time_s, selected[0])
     return VisionRadarMatch(
       point=selected[0],
       probability=vision.probability,
       score=selected[1],
       d_path=selected[2],
     )
+
+  def _fresh_stationary_blocked(self, point: RadarPointSnapshot) -> bool:
+    """A stationary track 3..40 m short of the shield (set only in the frames after a vision jump) that is not the
+    lead we matched last frame under a new id."""
+    return (
+      abs(point.v_lead) <= FRESH_STATIONARY_GATE_MAX_ABS_VLEAD_MPS
+      and point.d_rel + STATIONARY_CLOSER_THAN_MOVING_MIN_DREL_GAIN_M
+      < self._fresh_stationary_shield_d_rel
+      <= point.d_rel + MOVING_LEAD_SHIELD_MAX_GAP_M
+      and not self._continues_last_selection(point)
+    )
+
+  def _continues_last_selection(self, point: RadarPointSnapshot) -> bool:
+    """The radar re-numbered the lead we matched last frame (a braking lead crossing 4 m/s): same car, not fresh."""
+    if self._moving_selected is None or self._match_time_s is None:
+      return False
+    last_s, last = self._moving_selected
+    dt = self._match_time_s - last_s
+    return (
+      0.0 < dt <= VISION_LEAD_MAX_GAP_S
+      and abs(point.d_rel - (last.d_rel + last.v_rel * dt)) <= VISION_LEAD_MAX_POSITION_JUMP_M
+      and abs(point.y_rel - last.y_rel) <= MOVING_LEAD_SHIELD_MAX_DPATH_M
+      and abs(point.v_lead - last.v_lead) <= VISION_LEAD_MAX_SPEED_JUMP_MPS
+    )
+
+  def _vision_jumped(self, vision: VisionLead | None, time_s: float | None, v_ego: float | None) -> bool:
+    """The vision lead moved implausibly since the previous frame (a new object or a model glitch); an appearance from
+    nothing is not a jump, so a jam tail seen for the first time is unaffected."""
+    if vision is None or time_s is None or self._vision_previous is None:
+      return False
+    last_s, last = self._vision_previous
+    dt = time_s - last_s
+    if not 0.0 < dt <= VISION_LEAD_MAX_GAP_S:
+      return True
+    position_ok = v_ego is None or (
+      abs(vision.d_rel - (last.d_rel + (last.velocity - v_ego) * dt)) <= VISION_LEAD_MAX_POSITION_JUMP_M
+    )
+    return not position_ok or abs(vision.velocity - last.velocity) > VISION_LEAD_MAX_SPEED_JUMP_MPS
+
+  def _moving_lead_shield_d_rel(
+    self,
+    points: Iterable[RadarPointSnapshot],
+    path: Sequence[tuple[float, float]],
+    time_s: float | None,
+  ) -> float:
+    """Nearest frontRadar track that is measured, moving, central, confirmed and observed for
+    VISION_CORROBORATED_MIN_OBSERVED_S; -inf when there is none."""
+    shield = -math.inf
+    if time_s is None:
+      return shield
+    for point in points:
+      if (
+        point.source != "frontRadar"
+        or not point.measured
+        or point.radar_track_state < STATIONARY_RADAR_ONLY_FRONT_MIN_TRACK_STATE
+        or not 0.5 < point.d_rel < 180.0
+        or point.v_lead <= STATIONARY_MAX_ABS_VLEAD_MPS
+        or time_s - self._observed_since_s.get(self._identity(point), time_s)
+        < VISION_CORROBORATED_MIN_OBSERVED_S
+        or abs(project_to_model_path(path, point.d_rel, point.y_rel).d_path)
+        > MOVING_LEAD_SHIELD_MAX_DPATH_M
+      ):
+        continue
+      shield = point.d_rel if shield == -math.inf else min(shield, point.d_rel)
+    return shield
+
+  def _close_xyv_handoff_ready(
+    self, stationary: VisionRadarMatch | None, moving: VisionRadarMatch | None,
+    vision: VisionLead | None, time_s: float | None,
+  ) -> bool:
+    """Confirm repeated fresh x/y/v matches to a nearby overlapping body in a slow queue."""
+    close_xyv = (
+      stationary is not None and moving is not None and vision is not None and time_s is not None and math.isfinite(time_s)
+      and stationary.point.source == moving.point.source == "frontRadar"
+      and stationary.point.measured and moving.point.measured
+      and stationary.point.track_id != moving.point.track_id
+      and vision.probability >= STATIONARY_CLOSER_HANDOFF_MIN_VISION_PROB
+      and moving.point.radar_track_state >= STATIONARY_RADAR_ONLY_FRONT_MIN_TRACK_STATE
+      and moving.score >= VISION_MATCH_FRESH_MIN_SCORE
+      and 0.5 < moving.point.d_rel <= CLOSE_XYV_HANDOFF_MAX_DREL_M
+      and abs(moving.point.v_lead - moving.point.v_rel) <= CLOSE_XYV_HANDOFF_MAX_EGO_SPEED_MPS
+      and max(abs(stationary.point.v_lead), abs(moving.point.v_lead)) <= STATIONARY_MAX_ABS_VLEAD_MPS
+      and STATIONARY_CLOSER_HANDOFF_MIN_DREL_GAIN_M <= stationary.point.d_rel - moving.point.d_rel <= VISION_RADAR_MAX_DISTANCE_ERROR_M
+      and abs(moving.d_path) < PATH_OVERLAP_HALF_WIDTH_M
+      and abs(moving.point.y_rel - vision.y_rel) <= STATIONARY_CLOSER_HANDOFF_MAX_VISION_YREL_ERROR_M
+      and abs(moving.point.d_rel - vision.d_rel) + STATIONARY_CLOSER_HANDOFF_MIN_VISION_RANGE_GAIN_M
+      <= abs(stationary.point.d_rel - vision.d_rel)
+    )
+    if not close_xyv:
+      self._close_xyv_previous = None
+      self._close_xyv_since_s = None
+      return False
+    assert stationary is not None and moving is not None and time_s is not None
+    previous = self._close_xyv_previous
+    if (previous is None or previous[0] != stationary.point.track_id or previous[1].track_id != moving.point.track_id
+        or not 0.0 < time_s - previous[2] <= CLOSE_XYV_HANDOFF_MAX_FRAME_GAP_S
+        or not self._stationary_position_continuous(previous[1], previous[2], moving.point, time_s)):
+      self._close_xyv_since_s = time_s
+    self._close_xyv_previous = stationary.point.track_id, moving.point, time_s
+    assert self._close_xyv_since_s is not None
+    return time_s - self._close_xyv_since_s >= CLOSE_XYV_HANDOFF_CONFIRMATION_S - 1e-6
 
   def _stationary_closer_handoff_ready(
     self,
@@ -2695,6 +3786,34 @@ class VisionRadarMatcher:
     time_s: float | None,
   ) -> bool:
     """Confirm a nearer vision-range match before replacing a held radar ID."""
+    if self._close_xyv_handoff_ready(stationary, moving, vision, time_s):
+      return True
+    continuing = (
+      moving is not None
+      and time_s is not None
+      and self._identity(moving.point) == self._stationary_closer_challenger_identity
+      and self._stationary_closer_challenger_since_s is not None
+      and self._stationary_closer_challenger_last_point is not None
+      and self._stationary_closer_challenger_last_time_s is not None
+      and self._stationary_position_continuous(
+        self._stationary_closer_challenger_last_point,
+        self._stationary_closer_challenger_last_time_s,
+        moving.point,
+        time_s,
+      )
+    )
+    # Preserve a well-supported challenger across small positive cost jitter.
+    # Require prior strict support before using hysteresis; a single strong
+    # sample cannot seed it. Neither the 250 ms confirmation nor any physical
+    # veto is relaxed, and reversed preference still clears the pending ID.
+    cost_gain = STATIONARY_CLOSER_HANDOFF_MIN_COST_GAIN
+    if (
+      continuing
+      and self._stationary_closer_challenger_last_time_s
+      - self._stationary_closer_challenger_since_s
+      >= STATIONARY_CLOSER_HANDOFF_COST_HOLD_MIN_S
+    ):
+      cost_gain = STATIONARY_CLOSER_HANDOFF_HOLD_COST_GAIN
     held_cost = (
       self._stationary_vision_base_cost(vision, stationary.point)
       if stationary is not None
@@ -2712,7 +3831,7 @@ class VisionRadarMatcher:
       <= STATIONARY_CLOSER_HANDOFF_MAX_YREL_DELTA_M
       and held_cost is not None
       and challenger_cost is not None
-      and challenger_cost + STATIONARY_CLOSER_HANDOFF_MIN_COST_GAIN
+      and challenger_cost + cost_gain
       <= held_cost
     )
     vision_range_supported = (
@@ -2729,6 +3848,19 @@ class VisionRadarMatcher:
         + STATIONARY_CLOSER_HANDOFF_MIN_VISION_RANGE_GAIN_M
         <= abs(stationary.point.d_rel - vision.d_rel)
       )
+    )
+    distinct_vision_match = (
+      stationary is not None
+      and moving is not None
+      and vision is not None
+      and cost_supported
+      and vision_range_supported
+      and moving.point.radar_track_state >= STATIONARY_RADAR_ONLY_FRONT_MIN_TRACK_STATE
+      and moving.score >= VISION_MATCH_FRESH_MIN_SCORE
+      and abs(moving.point.d_rel - vision.d_rel) <= STATIONARY_DISTINCT_HANDOFF_MAX_VISION_ERROR_M
+      and abs(moving.point.d_rel - vision.d_rel)
+      <= STATIONARY_DISTINCT_HANDOFF_MAX_ERROR_RATIO * abs(stationary.point.d_rel - vision.d_rel)
+      and stationary.point.d_rel - moving.point.d_rel <= VISION_RADAR_MAX_DISTANCE_ERROR_M
     )
     eligible = (
       stationary is not None
@@ -2748,7 +3880,8 @@ class VisionRadarMatcher:
       and (
         STATIONARY_CLOSER_HANDOFF_MIN_DREL_GAIN_M
         <= stationary.point.d_rel - moving.point.d_rel
-        <= STATIONARY_CLOSER_HANDOFF_MAX_DREL_DELTA_M
+        and (stationary.point.d_rel - moving.point.d_rel <= STATIONARY_CLOSER_HANDOFF_MAX_DREL_DELTA_M
+             or distinct_vision_match)
       )
       and abs(stationary.point.v_lead - moving.point.v_lead)
       <= STATIONARY_CLOSER_HANDOFF_MAX_VLEAD_DELTA_MPS
@@ -2759,27 +3892,20 @@ class VisionRadarMatcher:
       return False
 
     identity = self._identity(moving.point)
-    continuing = (
-      identity == self._stationary_closer_challenger_identity
-      and self._stationary_closer_challenger_since_s is not None
-      and self._stationary_closer_challenger_last_point is not None
-      and self._stationary_closer_challenger_last_time_s is not None
-      and self._stationary_position_continuous(
-        self._stationary_closer_challenger_last_point,
-        self._stationary_closer_challenger_last_time_s,
-        moving.point,
-        time_s,
-      )
-    )
     if not continuing:
       self._stationary_closer_challenger_identity = identity
       self._stationary_closer_challenger_since_s = time_s
     self._stationary_closer_challenger_last_point = moving.point
     self._stationary_closer_challenger_last_time_s = time_s
+    confirmation_s = (
+      STATIONARY_DISTINCT_HANDOFF_CONFIRMATION_S
+      if stationary.point.d_rel - moving.point.d_rel > STATIONARY_CLOSER_HANDOFF_MAX_DREL_DELTA_M
+      else STATIONARY_CLOSER_HANDOFF_CONFIRMATION_S
+    )
     return (
       self._stationary_closer_challenger_since_s is not None
       and time_s - self._stationary_closer_challenger_since_s
-      >= STATIONARY_CLOSER_HANDOFF_CONFIRMATION_S
+      >= confirmation_s
     )
 
   def _adopt_stationary_closer_handoff(
@@ -2792,14 +3918,17 @@ class VisionRadarMatcher:
     self._stationary_pending_identity = None
     self._stationary_pending_since_s = None
     self._stationary_pending_vision_support_frames = 0
+    self._stationary_pending_last_support_time_s = None
     self._stationary_last_point = match.point
     self._stationary_last_time_s = time_s
     self._stationary_seed_probability = vision.probability
+    self._stationary_corner_supported = False
     base_cost = self._stationary_vision_base_cost(vision, match.point)
     self._stationary_seed_score = (
       base_cost if base_cost is not None else max(0.0, 1.0 - match.score)
     )
     self._stationary_path_outlier_since_s = None
+    self._stationary_front_departure_since_s = None
     self._reset_stationary_closer_challenger()
 
   def match(
@@ -2813,38 +3942,60 @@ class VisionRadarMatcher:
     prefer_corner_stationary: bool = False,
     prefer_primary_stationary: bool = False,
     yaw_rate_rad_s: float = 0.0,
+    allowed_output_sources: frozenset[str] | None = None,
   ) -> VisionRadarMatch | None:
     vision = vision_lead_from_model(model)
     self._update_vision_fallback(vision)
-    self._update_vision_side_cutin(
-      vision, path, time_s,
-    )
     point_values = tuple(points)
+    self._match_time_s = time_s
+    v_ego = next((p.v_lead - p.v_rel for p in point_values if p.measured), None)
+    if vision is None or self._vision_jumped(vision, time_s, v_ego):
+      self._vision_continuous_frames = 0
+    elif self._vision_previous is None:
+      # a lead seen for the first time (jam tail, car pulling in from the side) is not a jump
+      self._vision_continuous_frames = FRESH_STATIONARY_VISION_CONTINUITY_FRAMES
+    else:
+      self._vision_continuous_frames += 1
+    self._vision_previous = None if (vision is None or time_s is None) else (time_s, vision)
     stationary_values = (
       point_values
       if stationary_points is None
       else tuple(stationary_points)
     )
+    # SCC has no trustworthy lateral measurement. Keep it in longitudinal
+    # vision association, but never infer path occupancy, cross-sensor
+    # geometry or radar-only stationary/moving evidence from its yRel.
+    stationary_values = tuple(point for point in stationary_values if point.source != "scc")
     if (
       math.isfinite(yaw_rate_rad_s)
       and abs(yaw_rate_rad_s)
       >= STATIONARY_TURN_MIN_ABS_YAW_RATE_RAD_S
     ):
-      # During a tight turn, parked objects sweep laterally through the ego
-      # frame and can briefly overlap the curved model path. Do not let that
-      # geometry seed a new stationary corner-radar lead unless vision is
-      # consistently strong throughout the normal confirmation dwell. A
-      # stationary lead confirmed before the turn remains eligible.
+      # During a tight turn, side objects sweep laterally through the ego frame
+      # and can briefly overlap the curved model path. Besides parked objects,
+      # reject a far-lateral moving corner target when curve projection alone
+      # places it on-path. A strong vision match, or a lead confirmed before
+      # the turn, remains eligible.
       stationary_values = tuple(
         point for point in stationary_values
         if not (
           point.source.startswith("corner")
-          and abs(point.v_lead) <= STATIONARY_MAX_ABS_VLEAD_MPS
           and self._identity(point) != self.stationary_identity
           and (
             vision is None
             or vision.probability
             < STATIONARY_TURN_CORNER_MIN_VISION_PROB
+          )
+          and (
+            abs(point.v_lead) <= STATIONARY_MAX_ABS_VLEAD_MPS
+            or not turning_corner_path_entry_allowed(
+              point.source,
+              point.y_rel,
+              project_to_model_path(
+                path, point.d_rel, point.y_rel,
+              ).d_path,
+              yaw_rate_rad_s,
+            )
           )
         )
       )
@@ -2872,6 +4023,32 @@ class VisionRadarMatcher:
       for identity in stale_identities:
         self._observed_since_s.pop(identity, None)
         self._observed_last_s.pop(identity, None)
+    self._update_corner_motion_history(stationary_values, time_s)
+    self._update_stationary_front_evidence(vision, stationary_values, path, time_s, yaw_rate_rad_s)
+    conflicting_fronts = self._stationary_front_moving_vision_conflicts(
+      vision, stationary_values, path, time_s, yaw_rate_rad_s,
+    )
+    if conflicting_fronts:
+      for identity in conflicting_fronts:
+        self._stationary_front_evidence.pop(identity, None)
+      # Filter every admission path, including pending/dropout holds and the
+      # ordinary matcher. A closer high-quality return does not override
+      # independent evidence that vision belongs to a different moving object.
+      point_values = tuple(
+        point for point in point_values
+        if self._identity(point) not in conflicting_fronts
+      )
+      stationary_values = tuple(
+        point for point in stationary_values
+        if self._identity(point) not in conflicting_fronts
+      )
+      if (
+        self.stationary_identity in conflicting_fronts
+        or self._stationary_pending_identity in conflicting_fronts
+      ):
+        self._reset_stationary()
+      if self.last_identity in conflicting_fronts:
+        self._reset_moving()
     stationary = self._match_stationary(
       vision,
       stationary_values,
@@ -2879,11 +4056,27 @@ class VisionRadarMatcher:
       time_s,
       prefer_corner_stationary,
       prefer_primary_stationary,
+      yaw_rate_rad_s,
+      allowed_output_sources,
+    )
+    self._fresh_stationary_shield_d_rel = (
+      self._moving_lead_shield_d_rel(point_values, path, time_s)
+      if self._vision_continuous_frames < FRESH_STATIONARY_VISION_CONTINUITY_FRAMES
+      else -math.inf
     )
     moving = self._match_moving(vision, point_values, path)
+    output_values = (
+      stationary_values
+      if allowed_output_sources is None
+      else tuple(
+        point for point in stationary_values
+        if point.source in allowed_output_sources
+      )
+    )
+    closing_range = self._match_closing_range(vision, output_values, path, time_s, yaw_rate_rad_s)
     far_corroborated = self._match_far_vision_corroborated_radar(
       vision,
-      stationary_values,
+      output_values,
       path,
       time_s,
     )
@@ -2904,12 +4097,26 @@ class VisionRadarMatcher:
       )
       and abs(moving.point.v_lead) > STATIONARY_MAX_ABS_VLEAD_MPS
     ):
-      self._reset_stationary()
-      regular = moving
+      closer_high_quality_stationary = bool(
+        stationary.point.source == "frontRadar"
+        and stationary.point.measured
+        and stationary.point.radar_track_state
+        >= STATIONARY_RADAR_ONLY_FRONT_MIN_TRACK_STATE
+        and stationary.point.d_rel
+        + STATIONARY_CLOSER_THAN_MOVING_MIN_DREL_GAIN_M
+        < moving.point.d_rel
+        and abs(stationary.d_path)
+        <= STATIONARY_RADAR_ONLY_FRONT_FAR_MAX_DPATH_M
+      )
+      if closer_high_quality_stationary:
+        regular = stationary
+      else:
+        self._reset_stationary()
+        regular = moving
     else:
       regular = stationary if stationary is not None else moving
     radar_moving = self._match_radar_only_moving(
-      stationary_values,
+      output_values,
       path,
       time_s,
     )
@@ -2929,10 +4136,10 @@ class VisionRadarMatcher:
         return radar_moving
       return regular
     corroborated = self._match_vision_corroborated_radar(
-      vision, stationary_values, path, time_s,
+      vision, output_values, path, time_s,
     )
     if corroborated is None:
-      corroborated = far_corroborated
+      corroborated = closing_range if closing_range is not None else far_corroborated
     if (
       radar_moving is not None
       and (
@@ -2952,8 +4159,8 @@ def lead_from_radar_point(
 ) -> dict[str, Any]:
   return {
     "dRel": float(point.d_rel),
-    "yRel": float(point.y_rel),
-    "dPath": float(d_path),
+    "yRel": 0.0 if point.source == "scc" else float(point.y_rel),
+    "dPath": 0.0 if point.source == "scc" else float(d_path),
     "vRel": float(point.v_rel),
     "aRel": float(point.a_rel),
     "vLead": float(point.v_lead),
@@ -2962,7 +4169,7 @@ def lead_from_radar_point(
     "aLeadK": float(point.a_lead),
     "aLeadTau": 1.5,
     "jLead": float(point.j_lead),
-    "vLat": float(point.yv_rel),
+    "vLat": 0.0 if point.source == "scc" else float(point.yv_rel),
     "status": True,
     "fcw": False,
     "modelProb": float(model_probability),
@@ -2979,6 +4186,23 @@ def lead_from_vision_match(match: VisionRadarMatch) -> dict[str, Any]:
     match.probability,
     match.score,
   )
+
+
+def stationary_vision_support_probability(
+  vision: VisionLead | None,
+  point: RadarPointSnapshot,
+) -> float:
+  """Return vision confidence for a central slow radar hypothesis."""
+  if (
+    vision is None
+    or abs(point.v_lead - vision.velocity)
+    > STATIONARY_MAX_VISION_SPEED_DELTA_MPS
+    or VisionRadarMatcher._stationary_vision_cross_source_position_cost(
+      vision, point,
+    ) is None
+  ):
+    return 0.0
+  return vision.probability
 
 
 def match_dpath_primary_lead(
@@ -3003,6 +4227,19 @@ def match_dpath_primary_lead(
     stationary_values,
     enable_radar_tracks,
   )
+  allowed_output_sources = (
+    frozenset()
+    if enable_radar_tracks <= -2
+    else (
+      frozenset(("scc",))
+      if enable_radar_tracks <= 0
+      else (
+        PRIMARY_RADAR_SOURCES
+        if enable_radar_tracks == 2
+        else frozenset(("frontRadar",))
+      )
+    )
+  )
   return matcher.match(
     model,
     select_dpath_primary_radar_points(
@@ -3011,11 +4248,11 @@ def match_dpath_primary_lead(
     path,
     time_s=time_s,
     stationary_points=stationary_values,
-    # Match radard.py's front-first leadOne policy. A vision-supported
-    # stationary corner is the physical fallback, followed by SCC.
+    # Corner tracks may corroborate a configured primary, but never own L1.
     prefer_corner_stationary=False,
     prefer_primary_stationary=True,
     yaw_rate_rad_s=yaw_rate_rad_s,
+    allowed_output_sources=allowed_output_sources,
   )
 
 
