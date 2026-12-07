@@ -8,6 +8,11 @@ from openpilot.cereal import messaging, car, log
 from openpilot.common.filter_simple import FirstOrderFilter
 from openpilot.common.params import Params
 from openpilot.common.swaglog import cloudlog
+from openpilot.common.egpu_recovery_status import read_status as read_egpu_recovery, recovery_badge
+from openpilot.selfdrive.modeld.helpers import active_usbgpu_compiled_path, usbgpu_compile_pending
+from openpilot.selfdrive.modeld.big_model import model_cache_dir
+from openpilot.selfdrive.modeld.big_model_status import delivery_badge, read_big_model_status
+from openpilot.selfdrive.ui.carrot_param_cache import RealtimeUiParamSnapshot, TimedSnapshotCache, read_realtime_ui_params
 from openpilot.selfdrive.ui.lib.prime_state import PrimeState
 from openpilot.system.ui.lib.application import gui_app
 from openpilot.system.hardware import HARDWARE, PC
@@ -40,6 +45,7 @@ class UIState:
         "onroadEvents",
         "liveCalibration",
         "radarState",
+        "liveTracks",
         "deviceState",
         "pandaStates",
         "carParams",
@@ -57,10 +63,13 @@ class UIState:
         "liveParameters",
         "rawAudioData",
         "carrotMan",
+        "carrotNavi",
         "peripheralState",
         "liveDelay",
         "liveTorqueParameters",
         "lateralPlan",
+        "customReservedRawData0",
+        "customReservedRawData1",
       ]
     )
 
@@ -75,9 +84,15 @@ class UIState:
     self._started_prev: bool = False
 
     # Core state variables
-    self.is_metric: bool = self.params.get_bool("IsMetric")
+    self._realtime_params = TimedSnapshotCache(
+      RealtimeUiParamSnapshot(),
+      lambda: read_realtime_ui_params(self.params),
+    )
+    realtime_params = self._realtime_params.refresh(time.monotonic())
+    self.is_metric: bool = realtime_params.is_metric
     self.is_release = self.params.get_bool("IsReleaseBranch")
-    self.always_on_dm: bool = self.params.get_bool("AlwaysOnDM")
+    self.always_on_dm: bool = realtime_params.always_on_dm
+    self._record_audio_param: bool = realtime_params.record_audio
     self.started: bool = False
     self.ignition: bool = False
     self.recording_audio: bool = False
@@ -95,6 +110,17 @@ class UIState:
     # Brightness and UI options
     self.show_brightness_ratio: float = 1.0
     self.show_model_view: int = 0
+    self.share_data: bool = False
+    self.show_camera_with_cluster: bool = False
+    self.usbgpu_present: bool = False
+    self.usbgpu_compiled: bool = False
+    self.usbgpu_compile_pending: bool = False
+    self.usbgpu_delivery_badge = None
+    self.usbgpu_recovery_badge = None
+    self.usbgpu_loading: bool = False
+    self.usbgpu_active: bool = False
+    self.usbgpu_startup_failed: bool = False
+    self.jetlink_badge = None
 
     self.update_params()
 
@@ -148,10 +174,11 @@ class UIState:
     self.started = self.sm["deviceState"].started and self.ignition
 
     # Update recording audio state
-    self.recording_audio = self.params.get_bool("RecordAudio") and self.started
-
-    self.is_metric = self.params.get_bool("IsMetric")
-    self.always_on_dm = self.params.get_bool("AlwaysOnDM")
+    realtime_params = self._realtime_params.refresh(time.monotonic())
+    self._record_audio_param = realtime_params.record_audio
+    self.recording_audio = self._record_audio_param and self.started
+    self.is_metric = realtime_params.is_metric
+    self.always_on_dm = realtime_params.always_on_dm
 
   def _update_status(self) -> None:
     if self.started and self.sm.updated["selfdriveState"]:
@@ -199,6 +226,21 @@ class UIState:
     self.show_radar_info = self.params.get_int("ShowRadarInfo")
     self.show_brightness_ratio: float = self.params.get_int("ShowCustomBrightness") / 100.0
     self.show_model_view = self.params.get_int("ShowModelView")
+    self.share_data = self.params.get_bool("ShareData")
+    self.show_camera_with_cluster = self.params.get_int("ShowCameraWithCluster") == 1
+    self.usbgpu_present = self.params.get_bool("UsbGpuPresent")
+    # Runtime may temporarily fall back to the previous model's PKL. Keep the
+    # UI completion state tied to the active model so that fallback use does
+    # not look like the newly downloaded model was already compiled.
+    self.usbgpu_compiled = active_usbgpu_compiled_path() is not None
+    self.usbgpu_compile_pending = usbgpu_compile_pending()
+    self.usbgpu_delivery_badge = delivery_badge(read_big_model_status(model_cache_dir()))
+    self.usbgpu_loading = self.params.get_bool("UsbGpuLoading")
+    self.usbgpu_active = self.params.get_bool("UsbGpuActive")
+    self.usbgpu_startup_failed = self.params.get_bool("UsbGpuStartupFailed")
+    self.usbgpu_recovery_badge = recovery_badge(read_egpu_recovery())
+    from openpilot.common.jetlink_status import badge
+    self.jetlink_badge = badge()
 
     self._param_update_time = time.monotonic()
 
@@ -216,8 +258,7 @@ class Device:
     self._last_brightness: int = 0
     self._brightness_filter = FirstOrderFilter(BACKLIGHT_OFFROAD, 2.00, 1 / gui_app.target_fps)
     self._brightness_thread: threading.Thread | None = None
-    self._brightness_timer: int = 0
-    self._BRIGHTNESS_DELAY: int = 200
+    self._brightness_timer: int = 20
 
   @property
   def awake(self) -> bool:
@@ -267,36 +308,22 @@ class Device:
       else:
         clipped_brightness = ((clipped_brightness + 16.0) / 116.0) ** 3.0
 
-      clipped_brightness = float(np.interp(clipped_brightness, [0, 1], [30, 100]))
-      # 이벤트 감지 시 타이머 리셋
-      ss = ui_state.sm['selfdriveState']
-      has_event = ss.alertSize != 0 # and ss.alertStatus != log.SelfdriveState.AlertStatus.normal
-      if has_event:
-        self._brightness_timer = 0
-        self._brightness_filter.x = float(min(self._last_brightness / (ui_state.show_brightness_ratio or 1.0) * 2.0, 100.0))
-
-      self._brightness_timer += 1
+      clipped_brightness = float(np.clip(100.0 * clipped_brightness, 10.0, 100.0))
       ratio = ui_state.show_brightness_ratio
       if ratio <= 0.0:
-        # 자동모드: exposureValPercent가 높을수록(어두운 환경) 화면도 어둡게
-        # exposureValPercent를 직접 읽어서 반비례 적용
         try:
           exp_val = ui_state.sm['wideRoadCameraState'].exposureValPercent
-          # 어두운 환경(exp_val 높음) → 화면 밝기 낮춤 (30~80% 범위)
           auto_ratio = float(np.interp(exp_val, [0.0, 15.0], [0.8, 0.3]))
           clipped_brightness *= auto_ratio
         except Exception:
-          pass  # 센서값 없으면 원래 밝기 유지
-      elif self._brightness_timer >= self._BRIGHTNESS_DELAY:
-        # 타이머 경과: 설정값 그대로 → 어두움
+          pass
+      elif self._brightness_timer <= 0:
         clipped_brightness *= ratio
       else:
-        # 타이머 미만 (초기/이벤트/터치 직후): 설정값 × 2배 → 밝음
-        clipped_brightness *= min(ratio * 2.0, 1.0)
+        self._brightness_timer -= 1
 
     else:
-      # offroad 또는 센서 없음: 타이머 리셋
-      self._brightness_timer = 0
+      self._brightness_timer = 20
 
     brightness = round(self._brightness_filter.update(clipped_brightness))
     if not self._awake:
@@ -315,8 +342,7 @@ class Device:
 
     if ignition_just_turned_off or any(ev.left_down for ev in gui_app.mouse_events):
       self._reset_interactive_timeout()
-      self._brightness_timer = 0
-      self._brightness_filter.x = float(min(self._last_brightness / (ui_state.show_brightness_ratio or 1.0) * 2.0, 100.0))
+      self._brightness_timer = 20
 
     interaction_timeout = time.monotonic() > self._interaction_time
     if interaction_timeout and not self._prev_timed_out:

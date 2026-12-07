@@ -42,6 +42,9 @@ class CarInterface(CarInterfaceBase):
     elif ret.flags & VolkswagenFlags.MEB:
       # Set global MEB parameters (ID.4, ID.5, etc.)
       ret.safetyConfigs = [get_safety_config(structs.CarParams.SafetyModel.volkswagenMeb)]
+      if ret.flags & VolkswagenFlags.MEB_GEN2:
+        # 2024+ (ID.4 MK2 등): 신형 CRC 변형 - panda safety에 플래그 전달
+        ret.safetyConfigs[0].safetyParam |= VolkswagenSafetyFlags.ALT_CRC_VARIANT_1.value
       ret.enableBsm = 0x24C in fingerprint[0]  # MEB_Side_Assist_01
       ret.transmissionType = TransmissionType.direct
       # MEB is curvature-controlled (HCA_03). openpilot routes curvature cars through
@@ -53,6 +56,12 @@ class CarInterface(CarInterfaceBase):
 
       if 0x25D in fingerprint[0]:  # KLR_01 - capacitive steering wheel module (Emergency Assist hands-on)
         ret.flags |= VolkswagenFlags.STOCK_KLR_PRESENT.value
+
+      # 기어(GE_Fahrstufe) 소스: MK2(GEN2)는 Getriebe_11이 PT버스에 안 오고 Gateway_73으로만 온다.
+      # 차종 플래그 대신 실제 메시지 유무로 판정 (commaai/opendbc 방식).
+      # MK1 실차 rlog 검증: 두 메시지 모두 존재하며 GE_Fahrstufe 값이 1205/1205 프레임 완전 일치.
+      if 0x3DC in fingerprint[0]:  # Gateway_73
+        ret.flags |= VolkswagenFlags.ALT_GEAR.value
 
       if all(msg in fingerprint[2] for msg in (0x1A4, 0x1F0)):  # EA_01, EA_02 - Emergency Assist HUD
         ret.flags |= VolkswagenFlags.STOCK_EA_PRESENT.value
@@ -137,7 +146,7 @@ class CarInterface(CarInterfaceBase):
       # radarDelay 누락 시 레이더 리드의 위치/속도가 어긋나 조기제동·리드 불안정 유발.
       ret.longitudinalActuatorDelay = 0.5
       ret.radarDelay = 0.8
-      ret.longitudinalTuning.kiBP = [0., 30.]
-      ret.longitudinalTuning.kiV = [0.4, 0.]
+      ret.longitudinalTuning.kiBP = [0.]
+      ret.longitudinalTuning.kiV = [0.]
 
     return ret

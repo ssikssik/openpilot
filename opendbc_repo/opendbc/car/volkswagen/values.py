@@ -92,6 +92,11 @@ class CarControllerParams:
       self.STEERING_POWER_MAX      = 50    # HCA_03 maximum steering power %
       self.STEERING_POWER_MIN      = 4     # HCA_03 minimum steering power %
       self.STEERING_POWER_STEP     = 2     # HCA_03 steering power counter steps
+      self.HOLD_RELEASE_MAX_STEPS  = 100   # sustain ACC_Anfahren up to ~2s (ACC_CONTROL_STEP based)
+      self.HOLD_RELEASE_DONE_SPEED = 0.3   # m/s, above this the car has actually launched
+      # Dropping ACC_Anforderung_HMS straight from HALTEN(1)/ANFAHREN(4) to KEINE_ANFORDERUNG(0)
+      # can fault the car into park (commaai/opendbc). Pass through LOESEN_UEBER_RAMPE(5) below this speed.
+      self.HOLD_RELEASE_SPEED      = 5 * CV.KPH_TO_MS  # m/s
 
       self.CURVATURE_LIMITS: CurvatureSteeringLimits = CurvatureSteeringLimits(0.195)
 
@@ -185,11 +190,13 @@ class WMI(StrEnum):
 
 class VolkswagenSafetyFlags(IntFlag):
   LONG_CONTROL = 1
+  ALT_CRC_VARIANT_1 = 2  # MEB GEN2(2024+) 신형 CRC (infiniteCable2 동일 비트)
 
 
 class VolkswagenFlags(IntFlag):
   # Detected flags
   STOCK_HCA_PRESENT = 1
+  ALT_GEAR = 32  # 기어(GE_Fahrstufe)가 Getriebe_11 대신 Gateway_73(0x3DC)로 오는 차 (commaai/opendbc 동일 값)
   STOCK_KLR_PRESENT = 64  # capacitive steering wheel module present (KLR_01) -> EA hands-on pacification
   STOCK_EA_PRESENT = 16384  # Emergency Assist module present (EA_01/EA_02) -> relay EA HUD (wheel icon)
 
@@ -225,6 +232,8 @@ class VolkswagenMEBPlatformConfig(PlatformConfig):
 
   def init(self):
     self.flags |= VolkswagenFlags.MEB
+    if self.flags & VolkswagenFlags.MEB_GEN2:
+      self.dbc_dict = {Bus.pt: 'vw_meb_2024', Bus.radar: 'vw_meb_2024'}
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -514,6 +523,13 @@ class CAR(Platforms):
     VolkswagenCarSpecs(mass=2224, wheelbase=2.77),
     chassis_codes={"E2"},
     wmis={WMI.VOLKSWAGEN_USA_SUV, WMI.VOLKSWAGEN_EUROPE_CAR, WMI.VOLKSWAGEN_EUROPE_SUV},
+  )
+  VOLKSWAGEN_ID4_MK2 = VolkswagenMEBPlatformConfig(
+    [VWCarDocs("Volkswagen ID.4 2024-25")],
+    VolkswagenCarSpecs(mass=2224, wheelbase=2.77),
+    chassis_codes={"E8"},
+    wmis={WMI.VOLKSWAGEN_USA_SUV, WMI.VOLKSWAGEN_EUROPE_CAR, WMI.VOLKSWAGEN_EUROPE_SUV},
+    flags=VolkswagenFlags.MEB_GEN2,
   )
 
 

@@ -165,10 +165,14 @@ def acc_control_value(main_switch_on, acc_faulted, long_active, override):
   return acc_control
 
 
-def acc_hold_type(main_switch_on, acc_faulted, long_active, starting, stopping, esp_hold, override, override_begin, long_disabling):
-  if acc_faulted:
-    acc_hold_type = ACC_HMS_NO_REQUEST
-  elif not long_active:
+def acc_hold_type(main_switch_on, acc_faulted, long_active, starting, stopping, esp_hold, override, override_begin, long_disabling,
+                  releasing=False):
+  # releasing: 직전에 HALTEN(1)/ANFAHREN(4)/LOESEN_UEBER_RAMPE(5)를 보냈고 아직 저속인 상태.
+  # HALTEN/ANFAHREN -> KEINE_ANFORDERUNG(0) 직행은 차가 P로 폴트나므로 (commaai/opendbc 확인)
+  # 사이에 LOESEN_UEBER_RAMPE(5)를 끼워 넣는다.
+  # acc_faulted도 해제 경로를 탄다: 홀드 중 폴트가 나도 0으로 직행하지 않고 램프를 거치게 한다
+  # (commaai/opendbc는 accFaulted를 long_active에 포함시켜 항상 disengage 램프를 태운다).
+  if acc_faulted or not long_active:
     if long_disabling:
       acc_hold_type = ACC_HMS_RAMP_RELEASE  # ramp release right after disabling (prevents car error with EPB at low speed)
     else:
@@ -182,6 +186,8 @@ def acc_hold_type(main_switch_on, acc_faulted, long_active, starting, stopping, 
     acc_hold_type = ACC_HMS_RELEASE
   elif stopping or esp_hold:
     acc_hold_type = ACC_HMS_HOLD
+  elif releasing:
+    acc_hold_type = ACC_HMS_RAMP_RELEASE
   else:
     acc_hold_type = ACC_HMS_NO_REQUEST
   return acc_hold_type
@@ -282,7 +288,7 @@ def get_desired_gap(distance_bars, desired_gap, current_gap_signal):
   return gap
 
 
-def create_acc_hud_control(packer, bus, acc_control, set_speed, lead_visible, distance_bars, show_distance_bars, esp_hold, distance, desired_gap, fcw_alert, acc_event, speed_limit, event_speed_kph=0):
+def create_acc_hud_control(packer, bus, acc_control, set_speed, lead_visible, distance_bars, show_distance_bars, esp_hold, distance, desired_gap, fcw_alert, acc_event, speed_limit, event_speed_kph=0, status_icon=0):
   values = {
     "ACC_Status_ACC":                acc_control,
     "ACC_Tempolimit":                map_speed_to_acc_tempolimit(speed_limit) if acc_control in (ACC_HUD_ACTIVE, ACC_HUD_OVERRIDE) else 0,
@@ -300,7 +306,8 @@ def create_acc_hud_control(packer, bus, acc_control, set_speed, lead_visible, di
     "ACC_Enabled":                   1 if acc_control in (ACC_HUD_ACTIVE, ACC_HUD_OVERRIDE) else 0,
     "ACC_Standby_Override":          1 if acc_control != ACC_HUD_ACTIVE else 0,
     "Street_Color":                  1 if acc_control in (ACC_HUD_ACTIVE, ACC_HUD_OVERRIDE) else 0,
-    "Lead_Brightness":               3 if acc_control == ACC_HUD_ACTIVE else 0,
+    # Lead_Brightness 실차 스캔: 3=리드 하이라이트, 4~14=미니 상태 아이콘(이벤트 5~15와 동일 그림)
+    "Lead_Brightness":               status_icon if status_icon > 0 else (3 if acc_control == ACC_HUD_ACTIVE else 0),
     "ACC_Events":                    acc_event,
     # 커브(6)/교차로(9) 이벤트일 때 계기판에 표시되는 목표속도 (카메라 표지판은 ACC_Tempolimit 사용).
     # tjddyd0130/opendbc a6869ce 검증: if2 ACC_19의 140|10 (구 SET_ME_0X3FF = 미사용시 0)
