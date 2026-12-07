@@ -27,3 +27,18 @@ def test_stock_contract_requires_ten_fresh_advancing_crc_valid_frames(bus, fault
   stamp = now+.11 if fault == 'stale' else now-.1 if fault == 'clock_back' else now
   assert monitor.stock_ready(stamp) == (fault is None)
   assert not hasattr(monitor, 'update')  # no legacy sender remains
+
+
+def test_stalk_replay_matches_contributor_and_preserves_knob():
+  from opendbc.car.hyundai.stalk_trial import replay, crc
+  original = bytes.fromhex('f880300000000000')
+  assert replay(original, 'left').dat.hex() == 'de90304000000000'
+  for knob in (0, 0x10, 0x20, 0x24, 0x30, 0x34):
+    for counter in range(16):
+      data = bytearray(original)
+      data[1], data[2] = counter << 4, knob
+      data[0] = crc(data[1:])
+      for direction in ('left', 'right'):
+        out = replay(data, direction).dat
+        assert out[2] == knob and out[1] >> 4 == (counter+1) % 16
+        assert out[0] == crc(out[1:])

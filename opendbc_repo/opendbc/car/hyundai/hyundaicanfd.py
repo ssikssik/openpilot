@@ -1697,7 +1697,7 @@ def create_ccnc_messages(CP, packer, CAN, frame, CC, CS, hud_control,
           if hud_control.leftLaneDepart:
             values["LANELINE_LEFT"] = 4 if (frame // 50) % 2 == 0 else 1
           elif stock_lane_lines is not None and stock_lane_lines[0] is not None and (lane_color == 2 or stock_lane_lines[0] == 4):
-            # Existing departure/BSD/boundary and availability colors win;
+            # PV5 only: existing departure/BSD/boundary and availability colors win;
             # stock orange also takes priority over the green availability cue.
             values["LANELINE_LEFT"] = stock_lane_lines[0]
           else:

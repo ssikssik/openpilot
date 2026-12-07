@@ -121,6 +121,9 @@ def _car_state(distance_time_tenths=60):
   state.navi_ramp_098 = None
   state.navi_stub_09a = None
   state.hda_info_4a3 = None
+  state.ccnc_0x162, state.ccnc_signs_prev, state.roundabout_frames, state.roundabout_hold_enabled = None, 0, 0, True
+  state.tunnel_notice_frames, state.tunnel_banned, state.tunnel_hold_enabled = 0, False, True
+  state.motorway_frames = 0
   state.navi_proshort_msg = "NEW_MSG_4BA"
   state.navi_ramp_msg = None
   state.navi_stub_msg = "NEW_MSG_4BF"
@@ -827,6 +830,35 @@ def test_vehicle_navi_range_average_holds_section_until_zero():
   assert not state.vehicleNaviSpeedZoneActive
   assert not ret.vehicleNaviActive
   assert not ret.vehicleNaviSectionActive
+
+
+@pytest.mark.parametrize("avg_control", (False, True))
+def test_vehicle_navi_section_hold_respects_branch_avg_setting(avg_control):
+  # User policy: carrot-dev keeps its current OFF cancellation and ON section hold.
+  state = _car_state()
+  state.vehicleNaviCanControl = True
+  state.speedcamSectionAvgControl = avg_control
+  state.navi_position_4b4 = {"POS_RANGE_AVG_SPEED": 103}
+  cp = SimpleNamespace(dat={}, ts_nanos={"NEW_MSG_4B4": {"POS_RANGE_AVG_SPEED": 0}}, _last_update_nanos=0)
+  ret = SimpleNamespace(speedLimit=100.0, speedBumpDistance=0.0, schoolZoneActive=False)
+  for step in range(1, 6):  # 5 km through the zone, fresh 0x4B4 every step
+    cp.ts_nanos["NEW_MSG_4B4"]["POS_RANGE_AVG_SPEED"] = cp._last_update_nanos = step * 1_000_000_000
+    state.totalDistance = step * 1000.0
+    state._update_vehicle_navi_events(cp, ret, True)
+    assert ret.vehicleNaviActive == avg_control
+    assert ret.vehicleNaviSectionActive == avg_control
+    if avg_control:
+      assert ret.vehicleNaviSpeed == 100
+
+  state.navi_position_4b4["POS_RANGE_AVG_SPEED"] = 0
+  cp.ts_nanos["NEW_MSG_4B4"]["POS_RANGE_AVG_SPEED"] = cp._last_update_nanos = 6_000_000_000
+  state._update_vehicle_navi_events(cp, ret, True)
+  assert not ret.vehicleNaviSectionActive
+
+  section = _section_state()
+  section.speedcamSectionAvgControl = avg_control
+  section._apply_section_average(_section_ret(), True, False, False)
+  assert section.section_average.unlocked == avg_control
 
 
 def test_vehicle_navi_range_average_dbc_decodes_logged_frame():

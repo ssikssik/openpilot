@@ -902,7 +902,12 @@ static bool hyundai_canfd_tx_hook(const CANPacket_t *to_send_const) {
     }
   }
 
-  if (tx && !hyundai_spas_direct && ((addr == 0x165) || (addr == 0x16A)) && (GET_BUS(to_send) == 0)) {
+  // Only an accepted replacement may suppress stock forwarding. The outer
+  // hook's allowlist/relay rejection happens after this hook returns.
+  canfd_record_tx_time(GET_BUS(to_send), addr, accepted);
+
+  // Held only once accepted: the rx_tx hook sends a held frame without passing the tx hook or the allowlist again.
+  if (accepted && !hyundai_spas_direct && ((addr == 0x165) || (addr == 0x16A)) && (GET_BUS(to_send) == 0)) {
     HyundaiSpasPiggyback *pb = &hyundai_spas_pb[(addr == 0x165) ? 0 : 1];
     uint32_t now = microsecond_timer_get();
     if (get_ts_elapsed(now, pb->stock_us) < HYUNDAI_SPAS_PB_STOCK_US) {
@@ -913,10 +918,6 @@ static bool hyundai_canfd_tx_hook(const CANPacket_t *to_send_const) {
       safety_tx_buffered_for_fwd = true;
     }
   }
-
-  // Only an accepted replacement may suppress stock forwarding. The outer
-  // hook's allowlist/relay rejection happens after this hook returns.
-  canfd_record_tx_time(GET_BUS(to_send), addr, accepted);
 
   return tx;
 }

@@ -10,10 +10,14 @@ from opendbc.car import CanData
 from opendbc.car.crc import CRC16_XMODEM
 
 SPAS = {0x165: 24, 0x16A: 32}
-# Parking-ECU diagnostic ids/requests, used by the receive-only parked APRK probe (aprk_diag).
+# joongyu01: UDS frames kept for AprkDiag (aprk_diag.py) and the panda 0x7B1 rule tests
 APRK, RESPONSE = 0x7B1, 0x7B9
 EXTENDED = bytes.fromhex('0210030000000000')
+PATCH_DISABLE = bytes.fromhex('0328830100000000')
+DISABLE = bytes.fromhex('0328030100000000')  # request positive acknowledgement
+ENABLE = bytes.fromhex('0328000100000000')
 DEFAULT = bytes.fromhex('0210010000000000')
+PRESENT = bytes.fromhex('023e800000000000')
 
 
 def checksum(address, data):

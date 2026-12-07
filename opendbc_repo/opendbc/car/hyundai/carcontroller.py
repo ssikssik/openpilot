@@ -65,7 +65,7 @@ APRK_ADDR = 0x7B1
 APRK_EXT_SESSION = bytes([0x02, 0x10, 0x03, 0, 0, 0, 0, 0])
 APRK_COM_DISABLE = bytes([0x03, 0x28, 0x83, 0x01, 0, 0, 0, 0])
 APRK_DEFAULT_SESSION = bytes([0x02, 0x10, 0x01, 0, 0, 0, 0, 0])
-# Handoff like the owner's spas.Session: SPAS frames go out only after the ECU answered 10 03 (50 03) and its own SPAS1/
+# Acknowledged handoff: SPAS frames go out only after the ECU answered 10 03 (50 03) and its own SPAS1/
 # SPAS2 stayed off ECAN for 0.1 s; they stop the moment a stock frame shows up again. 10-26..30 it never answered on
 # bus 0 (0 of ~140) and every kick overwrote a live stock stream - 21 bus-offs and one CAN error at 112 km/h on 10-30
 # (02_logs/measurements.md §36). The request now also goes to ACAN, where a second SPAS1 stream runs.
@@ -1268,7 +1268,7 @@ class CarController(CarControllerBase):
       if hda2 and self.CP.flags & HyundaiFlags.ENABLE_BLINKERS:
         can_sends.extend(hyundaicanfd.create_spas_messages(self.packer, self.CAN, self.frame, CC.leftBlinker, CC.rightBlinker,
                                                            getattr(CS, "spas2", None)))
-      # Reject cached CarParams that still carry the retired host-SPAS flag (CANFD_SPAS_BLINKERS).
+      # Reject cached CarParams containing the retired host-SPAS flag;
       # A switched-off kick still restores its session and invalidates idle probe memory.
       elif not self.CP.flags & HyundaiFlags.CANFD_SPAS_BLINKERS and (self.blinker_control or self.blinker_test or self.aprk_state or
                                                                     self.spas_steer_test or self.spas_assist_active or self.spas_assist_sending or

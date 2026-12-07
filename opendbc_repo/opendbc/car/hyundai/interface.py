@@ -151,8 +151,8 @@ class CarInterface(CarInterfaceBase):
       # carrot-wip 6af3073e: an external indicator hold where the camera sends ADRV_0x1EA with DLC 32
       if ret.flags & HyundaiFlags.CAMERA_SCC and fingerprint[CAN.CAM].get(0x1EA) == 32:
         ret.extFlags |= HyundaiExtFlags.CANFD_INDICATOR_HOLD.value
-      # The host SPAS path (CanfdBlinkerControl -> CANFD_SPAS_BLINKERS) is retired and never enabled. An explicit
-      # CanfdBlinkerKick selection clears a leftover saved selection.
+      # carrot-wip b32b2dc47 retired the host SPAS path; CanfdBlinkerControl now only blocks external USB/BLE output
+      # (tools/jetlink/blink_owner.py). Our CanfdBlinkerKick (carcontroller, not limited to kick_compatible) clears it.
       if not docs and params.get_bool("CanfdBlinkerKick") and params.get_bool("CanfdBlinkerControl"):
         params.put_bool("CanfdBlinkerControl", False)
       # CanfdBlinkerKickMode 2/3: panda queues our SPAS frames as they come instead of holding them for the stock

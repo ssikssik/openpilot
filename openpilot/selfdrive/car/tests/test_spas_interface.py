@@ -18,7 +18,7 @@ def test_retired_host_spas_flag_is_never_assigned():
 @pytest.mark.parametrize('kick', [False, True])
 @pytest.mark.parametrize('control', [False, True])
 def test_blinker_kick_switches_spas_control_off(kick, control):
-  # joongyu01: CanfdBlinkerKick on -> CanfdBlinkerControl cleared at boot, so the two never pause APRK together
+  # joongyu01: CanfdBlinkerKick on -> the retired CanfdBlinkerControl (now only an external-output block) is cleared at boot
   source = Path('opendbc_repo/opendbc/car/hyundai/interface.py')
   tree = ast.parse(source.read_text(encoding='utf-8'))
   node = next(n for n in ast.walk(tree) if isinstance(n, ast.If) and 'CanfdBlinkerKick' in ast.unparse(n.test))
@@ -74,6 +74,7 @@ def test_retired_settings_cannot_be_selected_and_send_mode_is_an_explicit_choice
     assert name not in params
     assert name not in json.dumps(catalog['menu'])
   assert params['CanfdBlinkerKick']['default'] == 0
-  # This fork keeps its four Kick send modes (0 ECU reply, 1 piggyback, 2/3 direct); the default stays piggyback.
-  mode = params['CanfdBlinkerKickMode']
+  mode = params['CanfdBlinkerKickMode']  # joongyu01 keeps 0-3 (2/3 = CANFD_SPAS_DIRECT), not carrot-wip's 0/1 select
   assert (mode['min'], mode['max'], mode['default']) == (0, 3, 1)
+  # the retired host-SPAS flag is never set again (only kept so recorded CarParams still decode)
+  assert 'CANFD_SPAS_BLINKERS' not in Path('opendbc_repo/opendbc/car/hyundai/interface.py').read_text(encoding='utf-8')

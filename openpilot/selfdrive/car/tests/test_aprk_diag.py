@@ -280,6 +280,7 @@ def test_card_step_runs_probe_and_consumes_invalid_requests(rig, mode):
             state_update=lambda: r.cs, state_publish=lambda cs: None,
             cruise_main_toggle=NS(update=lambda *a: False), card_diag_stage_current={}, card_diag_recv_ns=10_000_000_000,
             pm=NS(send=lambda name, msg: sent.append(msg)), runtime_diagnostics=NS(record=lambda **k: None),
+            v_cruise_helper=NS(frame=1, runtime_timing={}),
             controls_update=lambda *a: controls.append(a))
   path = Path(__file__).parents[1] / 'card.py'
   tree = ast.parse(path.read_text(encoding='utf-8'))
