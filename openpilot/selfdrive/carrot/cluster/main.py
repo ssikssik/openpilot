@@ -20,11 +20,11 @@ from cluster_config import (
     CLUSTER_ENCODER_PARAM,
     CLUSTER_ENCODER_SOFTWARE,
     CLUSTER_HUD_MIRROR_PARAM,
-    CLUSTER_CORE_MODE_PARAM,
     CLUSTER_HUD_DEBUG_PARAM,
     CLUSTER_HUD_PARAM,
-    CLUSTER_LIVE_FPS_PARAM,
-    CLUSTER_PRIORITY_PARAM,
+    CLUSTER_ORIENTATION_PARAM,
+    CLUSTER_PANEL_LAYOUT_DRIVING_LEFT,
+    CLUSTER_PANEL_LAYOUT_PARAM,
     CLUSTER_RADAR_DISPLAY_PARAM,
     CLUSTER_RADAR_INFO_PARAM,
     CLUSTER_RADAR_SOURCE_COLOR_PARAM,
@@ -33,17 +33,15 @@ from cluster_config import (
     CLUSTER_SCREEN_MODE_DEBUG_GRAPH,
     CLUSTER_SCREEN_MODE_DEBUG_GRAPH_RIGHT,
     CLUSTER_SCREEN_MODE_NAVI,
-    CLUSTER_SCREEN_MODE_NAVI_DEBUG,
     CLUSTER_SCREEN_MODE_PARAM,
     CLUSTER_THEME_PARAM,
     DESIGN_HEIGHT,
     DESIGN_WIDTH,
     normalize_cluster_brightness_percent,
+    cluster_camera_view_is_road_camera,
     normalize_cluster_camera_view_mode,
-    normalize_cluster_core_mode,
     normalize_cluster_encoder_mode,
-    normalize_cluster_live_fps,
-    normalize_cluster_priority,
+    normalize_cluster_panel_layout,
     normalize_cluster_radar_display_mode,
     normalize_cluster_radar_info_mode,
     normalize_cluster_radar_source_color_mode,
@@ -55,6 +53,7 @@ from cluster_gamepad import DualSenseSimulator
 from cluster_git_status import GitBranchStatusProvider
 from cluster_gles_dmabuf import DirectNv12DmabufError
 from cluster_gles_readback import DirectNv12ReadbackError
+from cluster_display import CLUSTER_LANGUAGE_KO, normalize_cluster_language, normalize_metric_setting
 from cluster_h264_pipeline import (
     DEFAULT_H264_DEVICE,
     DEFAULT_H264_ENCODER_ALIGN,
@@ -69,17 +68,20 @@ from cluster_h264_pipeline import (
 from cluster_live import OpenpilotLiveSource
 from cluster_models import RouteOverlay, SimulatorInput
 from cluster_navi_overlay import merge_navi_overlay_state
-from cluster_profile import GcProfileHook, ProfileReporter, freeze_gc_after_init
+from cluster_profile import GcProfileHook, ProfileReporter, freeze_gc_after_init, restore_gc_after_run
 from cluster_renderer import ClusterUiRenderer
 from cluster_route_replay import (
+    ROUTE_CORNER_SOURCE_CHOICES,
+    ROUTE_CORNER_SOURCE_LIVE,
     ROUTE_FRONT_RADAR_ONLY_ENV,
     RouteReplaySource,
     adjacent_route_log_path,
 )
 from cluster_simulator import ClusterSimulator, RandomInputSource
 from cluster_system_monitor import ClusterProcessCoreUsageSampler, NetworkAddressProvider
-from cluster_usb_display import TuringUsbDisplay, find_supported_usb_product, product_id_for_hud_mode
+from cluster_usb_display import TuringUsbDisplay, find_supported_usb_product, product_id_for_hud_mode, _set_cluster_hud_connected
 from cluster_usb_pipeline import AsyncJpegUsbPipeline
+from openpilot.common.display_scheduling import DisplayScheduler
 from openpilot.selfdrive.controls.lib.cutin_alert import CutinAlertCandidate, CutinAlertTracker
 
 DEFAULT_FPS = 0.0
@@ -88,13 +90,17 @@ DEFAULT_H264_BITRATE = "auto"
 DEFAULT_H264_GOP = 1
 DEFAULT_H264_DIMENSION_ALIGN = 1
 THEME_PARAM_POLL_SECONDS = 1.0
+DISPLAY_PREF_PARAM_POLL_SECONDS = 1.0
+CLOCK_VISIBILITY_PARAM_POLL_SECONDS = 1.0
 FPS_PARAM_POLL_SECONDS = 1.0
-BRIGHTNESS_PARAM_POLL_SECONDS = 1.0
+BRIGHTNESS_PARAM_POLL_SECONDS = 0.1
 SCREEN_MODE_PARAM_POLL_SECONDS = 1.0
 CAMERA_VIEW_PARAM_POLL_SECONDS = 1.0
+PANEL_LAYOUT_PARAM_POLL_SECONDS = 1.0
 RADAR_PARAM_POLL_SECONDS = 1.0
 HUD_MODE_PARAM_POLL_SECONDS = 1.0
 HUD_MIRROR_PARAM_POLL_SECONDS = 1.0
+HUD_OUTPUT_GATE_PARAM_POLL_SECONDS = 0.1
 
 try:
     from openpilot.system.hardware import TICI
@@ -108,10 +114,6 @@ def live_debug_panel_enabled(screen_mode: int) -> bool:
 
 def live_debug_plot_enabled(screen_mode: int) -> bool:
     return screen_mode in (CLUSTER_SCREEN_MODE_DEBUG_GRAPH, CLUSTER_SCREEN_MODE_DEBUG_GRAPH_RIGHT)
-
-
-def live_navi_debug_enabled(screen_mode: int) -> bool:
-    return screen_mode == CLUSTER_SCREEN_MODE_NAVI_DEBUG
 
 
 def resolved_usb_display_fps(
@@ -238,8 +240,56 @@ class ClusterThemeParamReader:
             return "auto"
 
 
-class ClusterLiveFpsParamReader:
+class ClusterDisplayPreferencesParamReader:
     def __init__(self) -> None:
+        self._params = None
+        try:
+            from openpilot.common.params import Params
+
+            self._params = Params()
+        except Exception:
+            pass
+
+    def read(self) -> tuple[str, bool]:
+        if self._params is None:
+            return CLUSTER_LANGUAGE_KO, True
+        try:
+            language = normalize_cluster_language(
+                self._params.get("LanguageSetting", return_default=True),
+                default=CLUSTER_LANGUAGE_KO,
+            )
+            is_metric = normalize_metric_setting(
+                self._params.get("IsMetric", return_default=True),
+                default=True,
+            )
+            return language, is_metric
+        except Exception:
+            return CLUSTER_LANGUAGE_KO, True
+
+
+class ClusterClockVisibilityParamReader:
+    def __init__(self) -> None:
+        self._params = None
+        try:
+            from openpilot.common.params import Params
+
+            self._params = Params()
+        except Exception:
+            pass
+
+    def read(self) -> bool:
+        if self._params is None:
+            return True
+        try:
+            return self._params.get_int("ShowDateTime") in (1, 2)
+        except Exception:
+            return True
+
+
+class ClusterUsbFpsReader:
+    def __init__(self, normal_fps: float = 10.0, *, egpu_max_fps: float = 5.0) -> None:
+        self.normal_fps = normal_fps
+        self.egpu_max_fps = egpu_max_fps
         self._params = None
         try:
             from openpilot.common.params import Params
@@ -250,11 +300,11 @@ class ClusterLiveFpsParamReader:
 
     def read(self) -> float:
         if self._params is None:
-            return 0.0
+            return self.normal_fps
         try:
-            return normalize_cluster_live_fps(self._params.get_int(CLUSTER_LIVE_FPS_PARAM))
+            return min(self.egpu_max_fps, self.normal_fps) if self._params.get_bool("UsbGpuActive") else self.normal_fps
         except Exception:
-            return 0.0
+            return self.normal_fps
 
 
 class ClusterHudBrightnessParamReader:
@@ -274,6 +324,27 @@ class ClusterHudBrightnessParamReader:
             return normalize_cluster_brightness_percent(self._params.get_int(CLUSTER_BRIGHTNESS_PARAM))
         except Exception:
             return 0
+
+
+class ClusterHudOrientationParamReader:
+    def __init__(self) -> None:
+        self._params = None
+        try:
+            from openpilot.common.params import Params
+
+            self._params = Params()
+        except Exception:
+            pass
+
+    def read(self) -> int:
+        if self._params is None:
+            return 0
+        try:
+            orientation = int(self._params.get_int(CLUSTER_ORIENTATION_PARAM))
+            return orientation if orientation in (0, 1, 2, 3) else 0
+        except Exception:
+            return 0
+
 
 class ClusterHudMirrorParamReader:
     def __init__(self) -> None:
@@ -329,6 +400,25 @@ class ClusterCameraViewModeParamReader:
             return normalize_cluster_camera_view_mode(self._params.get_int(CLUSTER_CAMERA_VIEW_MODE_PARAM))
         except Exception:
             return 0
+
+
+class ClusterPanelLayoutParamReader:
+    def __init__(self) -> None:
+        self._params = None
+        try:
+            from openpilot.common.params import Params
+
+            self._params = Params()
+        except Exception:
+            pass
+
+    def read(self) -> int:
+        if self._params is None:
+            return CLUSTER_PANEL_LAYOUT_DRIVING_LEFT
+        try:
+            return normalize_cluster_panel_layout(self._params.get_int(CLUSTER_PANEL_LAYOUT_PARAM))
+        except Exception:
+            return CLUSTER_PANEL_LAYOUT_DRIVING_LEFT
 
 
 class ClusterRadarInfoParamReader:
@@ -468,44 +558,6 @@ class ClusterHudEncoderParamReader:
             return None
 
 
-class ClusterHudCoreModeParamReader:
-    def __init__(self) -> None:
-        self._params = None
-        try:
-            from openpilot.common.params import Params
-
-            self._params = Params()
-        except Exception:
-            pass
-
-    def read(self) -> int | None:
-        if self._params is None:
-            return None
-        try:
-            return normalize_cluster_core_mode(self._params.get_int(CLUSTER_CORE_MODE_PARAM))
-        except Exception:
-            return None
-
-
-class ClusterHudPriorityParamReader:
-    def __init__(self) -> None:
-        self._params = None
-        try:
-            from openpilot.common.params import Params
-
-            self._params = Params()
-        except Exception:
-            pass
-
-    def read(self) -> int | None:
-        if self._params is None:
-            return None
-        try:
-            return normalize_cluster_priority(self._params.get_int(CLUSTER_PRIORITY_PARAM))
-        except Exception:
-            return None
-
-
 def route_overlay_for_mode(
     overlay: RouteOverlay | None,
     mode: str,
@@ -560,7 +612,7 @@ def align_dimension(value: int, alignment: int) -> int:
 def run_demo(
     duration_seconds: float | None,
     target_fps: float,
-    live_fps_param_reader: ClusterLiveFpsParamReader | None,
+    usb_fps_reader: ClusterUsbFpsReader | None,
     input_mode: str,
     navi_host: str,
     navi_port: int,
@@ -612,9 +664,11 @@ def run_demo(
     usb_fast_drain_timeout_ms: int,
     route_path: Path,
     route_log: str,
+    route_corner_source: str,
     route_overlay_mode: str,
     route_tools_mode: str,
     camera_view_mode: int | None,
+    panel_layout: str | int | None,
     route_loop: bool,
     route_pause_on_cutin: bool,
     route_replay_speed: float,
@@ -632,13 +686,12 @@ def run_demo(
     screen_mode: str | None,
     hud_mode_watch: int | None,
     hud_encoder_watch: int | None,
-    hud_core_mode_watch: int | None,
-    hud_priority_watch: int | None,
+    language: str | None,
+    is_metric: bool | None,
+    usb_h264_ffmpeg_threads: int = 0,
 ) -> None:
-    if hud_core_mode_watch is not None:
-        hud_core_mode_watch = normalize_cluster_core_mode(hud_core_mode_watch)
-    if hud_priority_watch is not None:
-        hud_priority_watch = normalize_cluster_priority(hud_priority_watch)
+    scheduler = DisplayScheduler(4, enabled=TICI)
+    scheduler.update(False, force=True)
     profile = ProfileReporter(profile_render, profile_interval_s)
     gc_hook = GcProfileHook(profile) if profile_render else None
     if gc_hook is not None:
@@ -661,6 +714,9 @@ def run_demo(
     usb_pipeline: AsyncJpegUsbPipeline | None = None
     h264_pipeline: H264UsbPipeline | None = None
     active_brightness_setting = normalize_cluster_brightness_percent(usb_brightness)
+    usb_orientation_param_reader = ClusterHudOrientationParamReader()
+    initial_orientation = usb_orientation_param_reader.read()
+    active_orientation = initial_orientation if initial_orientation in (0, 2) else 0
 
     hud_mirror_param_reader = ClusterHudMirrorParamReader()
     active_hud_mirror_mode = hud_mirror_param_reader.read()
@@ -687,19 +743,20 @@ def run_demo(
                 product_id_for_hud_mode(hud_mode_watch) if hud_mode_watch is not None else None
             ),
         )
+        # H.264 startup command 13 carries this state; do not add another
+        # mandatory sync transaction immediately after USB initialization.
+        usb_display.set_orientation(active_orientation)
         usb_display.set_profile_enabled(profile_render)
-        profile_stage = time.perf_counter()
-        try:
-            usb_display.open()
-        except Exception:
-            usb_display.close()
-            raise
-        profile.add_elapsed("usb.open", profile_stage)
-        profile.add_samples(usb_display.profile_samples())
-        usb_display.clear_profile_samples()
-        if usb_async and usb_codec == "jpeg":
-            usb_pipeline = AsyncJpegUsbPipeline(usb_display)
-            usb_pipeline.start()
+        if not getattr(usb_display, "open_after_renderer", False):
+            profile_stage = time.perf_counter()
+            try:
+                usb_display.open()
+            except Exception:
+                usb_display.close()
+                raise
+            profile.add_elapsed("usb.open", profile_stage)
+            profile.add_samples(usb_display.profile_samples())
+            usb_display.clear_profile_samples()
 
     frame_width = width or (usb_display.landscape_width if usb_display is not None else DESIGN_WIDTH)
     frame_height = height or (usb_display.landscape_height if usb_display is not None else DESIGN_HEIGHT)
@@ -725,6 +782,24 @@ def run_demo(
     theme_override = normalize_cluster_theme_mode(theme_mode) if theme_mode is not None else None
     theme_param_reader = ClusterThemeParamReader() if theme_override is None else None
     active_theme_mode = theme_override or (theme_param_reader.read() if theme_param_reader is not None else "auto")
+    display_pref_param_reader = (
+        ClusterDisplayPreferencesParamReader()
+        if language is None or is_metric is None
+        else None
+    )
+    param_language, param_is_metric = (
+        display_pref_param_reader.read()
+        if display_pref_param_reader is not None
+        else (CLUSTER_LANGUAGE_KO, True)
+    )
+    active_language = (
+        normalize_cluster_language(language, default=CLUSTER_LANGUAGE_KO)
+        if language is not None
+        else param_language
+    )
+    active_is_metric = bool(is_metric) if is_metric is not None else param_is_metric
+    clock_visibility_param_reader = ClusterClockVisibilityParamReader()
+    active_clock_visible = clock_visibility_param_reader.read()
     screen_mode_override = normalize_cluster_screen_mode(screen_mode) if screen_mode is not None else None
     screen_mode_param_reader = (
         ClusterScreenModeParamReader()
@@ -750,6 +825,17 @@ def run_demo(
         if camera_view_override is not None
         else camera_view_param_reader.read()
     )
+    panel_layout_override = (
+        normalize_cluster_panel_layout(panel_layout)
+        if panel_layout is not None
+        else None
+    )
+    panel_layout_param_reader = ClusterPanelLayoutParamReader() if panel_layout_override is None else None
+    active_panel_layout = (
+        panel_layout_override
+        if panel_layout_override is not None
+        else panel_layout_param_reader.read()
+    )
     radar_info_param_reader = ClusterRadarInfoParamReader()
     active_radar_info_mode = radar_info_param_reader.read()
     radar_display_param_reader = ClusterRadarDisplayParamReader()
@@ -758,8 +844,6 @@ def run_demo(
     active_radar_source_color_mode = radar_source_color_param_reader.read()
     hud_mode_param_reader = ClusterHudModeParamReader() if hud_mode_watch is not None else None
     hud_encoder_param_reader = ClusterHudEncoderParamReader() if hud_encoder_watch is not None else None
-    hud_core_mode_param_reader = ClusterHudCoreModeParamReader() if hud_core_mode_watch is not None else None
-    hud_priority_param_reader = ClusterHudPriorityParamReader() if hud_priority_watch is not None else None
     hud_debug_param_reader = ClusterHudOutputGateParamReader() if hud_mode_watch is not None or input_mode == "live" else None
     hud_output_gate_param_reader = hud_debug_param_reader if hud_mode_watch is not None else None
     active_hud_debug_mode = hud_debug_param_reader.read_mode() if hud_debug_param_reader is not None else 0
@@ -769,9 +853,18 @@ def run_demo(
         target_fps=max(0, int(round(target_fps))),
         theme_mode=active_theme_mode,
         screen_mode=active_screen_mode,
+        panel_layout=active_panel_layout,
+        language=active_language,
+        is_metric=active_is_metric,
     )
+    print(
+        f"Display preferences initial: language={active_language} units={'metric' if active_is_metric else 'imperial'}",
+        flush=True,
+    )
+    print(f"ShowDateTime external HUD clock: {'on' if active_clock_visible else 'off'}", flush=True)
     print(f"{CLUSTER_SCREEN_MODE_PARAM} initial: {active_screen_mode}", flush=True)
     print(f"{CLUSTER_CAMERA_VIEW_MODE_PARAM} initial: {active_camera_view_mode}", flush=True)
+    print(f"{CLUSTER_PANEL_LAYOUT_PARAM} initial: {active_panel_layout}", flush=True)
     print(
         f"{CLUSTER_RADAR_INFO_PARAM} initial: {active_radar_info_mode} "
         f"{CLUSTER_RADAR_DISPLAY_PARAM} initial: {active_radar_display_mode} "
@@ -808,7 +901,7 @@ def run_demo(
         live_source.set_debug_panels_enabled(
             live_debug=live_debug_panel_enabled(active_screen_mode),
             debug_plot=live_debug_plot_enabled(active_screen_mode),
-            navi_debug=live_navi_debug_enabled(active_screen_mode),
+            navi_debug=False,
         )
     route_source = None
     if input_mode == "route":
@@ -820,7 +913,7 @@ def run_demo(
                 route_start_segment,
                 route_max_segments,
                 0.0,
-                "live",
+                route_corner_source,
                 0.0,
             )
         except Exception:
@@ -853,17 +946,21 @@ def run_demo(
         "route_loop": route_loop,
         "pause_on_cutin": route_pause_on_cutin,
         "show_route_overlay": active_route_overlay_mode != "off",
-        "road_camera": active_camera_view_mode == CLUSTER_CAMERA_VIEW_MODE_ROAD_CAMERA,
+        "road_camera": cluster_camera_view_is_road_camera(active_camera_view_mode),
     }
     last_frame_time = start_time
     last_report_time = start_time
     next_theme_param_read = start_time
+    next_display_pref_param_read = start_time
+    next_clock_visibility_param_read = start_time
     next_fps_param_read = start_time + FPS_PARAM_POLL_SECONDS
     next_brightness_param_read = start_time
     next_screen_mode_param_read = start_time
     next_camera_view_param_read = start_time
+    next_panel_layout_param_read = start_time
     next_radar_param_read = start_time
     next_hud_mode_param_read = start_time
+    next_hud_output_gate_param_read = start_time
     next_hud_mirror_param_read = start_time + HUD_MIRROR_PARAM_POLL_SECONDS
     report_frames = 0
     display_actual_fps: float | None = None
@@ -896,7 +993,7 @@ def run_demo(
                 None,
                 1,
                 0.0,
-                "live",
+                route_corner_source,
                 route_active_corner_lateral_offset_m,
             )
         except Exception as exc:
@@ -922,15 +1019,16 @@ def run_demo(
         )
         return True
 
-    if hud_output_gate_param_reader is not None and not hud_output_gate_param_reader.allowed():
-        print(
-            f"{CLUSTER_HUD_DEBUG_PARAM}=0 and IsOnroad=0; "
-            "cluster HUD output remains off",
-            flush=True,
-        )
-        return
-
+    previous_gc_thresholds = None
     try:
+        if hud_output_gate_param_reader is not None and not hud_output_gate_param_reader.allowed():
+            print(
+                f"{CLUSTER_HUD_DEBUG_PARAM}=0 and IsOnroad=0; "
+                "cluster HUD output remains off",
+                flush=True,
+            )
+            return
+
         if route_source is not None and route_tools_mode == "separate":
             from cluster_replay_tools import RouteReplayToolsWindow
 
@@ -938,6 +1036,16 @@ def run_demo(
         renderer.open(hidden=output_mode == "usb")
         profile.add_samples(renderer.profile_samples())
         renderer.clear_profile_samples()
+        if usb_display is not None:
+            if getattr(usb_display, "open_after_renderer", False):
+                profile_stage = time.perf_counter()
+                usb_display.open()
+                profile.add_elapsed("usb.open", profile_stage)
+                profile.add_samples(usb_display.profile_samples())
+                usb_display.clear_profile_samples()
+            if usb_async and usb_codec == "jpeg":
+                usb_pipeline = AsyncJpegUsbPipeline(usb_display)
+                usb_pipeline.start()
         if usb_display is not None and usb_codec == "h264":
             h264_encoder_fps = resolved_h264_encoder_fps(target_fps, usb_h264_fps)
             h264_pipeline = H264UsbPipeline(
@@ -963,6 +1071,7 @@ def run_demo(
                 usb_h264_dump,
                 usb_h264_debug,
                 usb_h264_diagnose_interval_s,
+                ffmpeg_threads=usb_h264_ffmpeg_threads,
             )
             profile_stage = time.perf_counter()
             h264_pipeline.start()
@@ -1022,7 +1131,7 @@ def run_demo(
                     flush=True,
                 )
         if gc_freeze_init:
-            freeze_gc_after_init(profile)
+            previous_gc_thresholds = freeze_gc_after_init(profile)
         while True:
             if stop_requested:
                 break
@@ -1041,6 +1150,19 @@ def run_demo(
 
             now = time.perf_counter()
 
+            if (
+                hud_output_gate_param_reader is not None
+                and now >= next_hud_output_gate_param_read
+            ):
+                if not hud_output_gate_param_reader.allowed():
+                    print(
+                        f"{CLUSTER_HUD_DEBUG_PARAM}=0 and IsOnroad=0; "
+                        "exiting to turn off cluster HUD output",
+                        flush=True,
+                    )
+                    break
+                next_hud_output_gate_param_read = now + HUD_OUTPUT_GATE_PARAM_POLL_SECONDS
+
             if now >= next_hud_mirror_param_read:
                 next_hud_mirror_mode = hud_mirror_param_reader.read()
                 if next_hud_mirror_mode != active_hud_mirror_mode:
@@ -1057,6 +1179,34 @@ def run_demo(
                 if next_theme_mode != renderer.theme_mode:
                     renderer.set_theme_mode(next_theme_mode)
                 next_theme_param_read = now + THEME_PARAM_POLL_SECONDS
+            if display_pref_param_reader is not None and now >= next_display_pref_param_read:
+                param_language, param_is_metric = display_pref_param_reader.read()
+                next_language = (
+                    normalize_cluster_language(language, default=CLUSTER_LANGUAGE_KO)
+                    if language is not None
+                    else param_language
+                )
+                next_is_metric = bool(is_metric) if is_metric is not None else param_is_metric
+                if next_language != renderer.language or next_is_metric != renderer.is_metric:
+                    old_units = "metric" if renderer.is_metric else "imperial"
+                    next_units = "metric" if next_is_metric else "imperial"
+                    print(
+                        f"Display preferences updated: {renderer.language}/{old_units} -> {next_language}/{next_units}",
+                        flush=True,
+                    )
+                    renderer.set_display_preferences(next_language, next_is_metric)
+                next_display_pref_param_read = now + DISPLAY_PREF_PARAM_POLL_SECONDS
+            if now >= next_clock_visibility_param_read:
+                next_clock_visible = clock_visibility_param_reader.read()
+                if next_clock_visible != active_clock_visible:
+                    old_clock_state = "on" if active_clock_visible else "off"
+                    next_clock_state = "on" if next_clock_visible else "off"
+                    print(
+                        f"ShowDateTime external HUD clock: {old_clock_state} -> {next_clock_state}",
+                        flush=True,
+                    )
+                    active_clock_visible = next_clock_visible
+                next_clock_visibility_param_read = now + CLOCK_VISIBILITY_PARAM_POLL_SECONDS
             if screen_mode_param_reader is not None and now >= next_screen_mode_param_read:
                 next_screen_mode = screen_mode_param_reader.read()
                 if next_screen_mode != renderer.screen_mode:
@@ -1069,7 +1219,7 @@ def run_demo(
                         live_source.set_debug_panels_enabled(
                             live_debug=live_debug_panel_enabled(next_screen_mode),
                             debug_plot=live_debug_plot_enabled(next_screen_mode),
-                            navi_debug=live_navi_debug_enabled(next_screen_mode),
+                            navi_debug=False,
                         )
                 next_screen_mode_param_read = now + SCREEN_MODE_PARAM_POLL_SECONDS
             if now >= next_camera_view_param_read:
@@ -1083,6 +1233,16 @@ def run_demo(
                         )
                         active_camera_view_mode = next_camera_view_mode
                 next_camera_view_param_read = now + CAMERA_VIEW_PARAM_POLL_SECONDS
+            if panel_layout_param_reader is not None and now >= next_panel_layout_param_read:
+                next_panel_layout = panel_layout_param_reader.read()
+                if next_panel_layout != renderer.panel_layout:
+                    print(
+                        f"{CLUSTER_PANEL_LAYOUT_PARAM} updated: "
+                        f"{renderer.panel_layout} -> {next_panel_layout}",
+                        flush=True,
+                    )
+                    renderer.set_panel_layout(next_panel_layout)
+                next_panel_layout_param_read = now + PANEL_LAYOUT_PARAM_POLL_SECONDS
             if now >= next_radar_param_read:
                 next_radar_info_mode = radar_info_param_reader.read()
                 if next_radar_info_mode != active_radar_info_mode:
@@ -1114,10 +1274,7 @@ def run_demo(
                 and (
                     hud_mode_param_reader is not None
                     or hud_encoder_param_reader is not None
-                    or hud_core_mode_param_reader is not None
-                    or hud_priority_param_reader is not None
                     or hud_debug_param_reader is not None
-                    or hud_output_gate_param_reader is not None
                 )
             ):
                 next_hud_mode = hud_mode_param_reader.read() if hud_mode_param_reader is not None else None
@@ -1134,22 +1291,6 @@ def run_demo(
                         flush=True,
                     )
                     break
-                next_hud_core_mode = hud_core_mode_param_reader.read() if hud_core_mode_param_reader is not None else None
-                if next_hud_core_mode is not None and next_hud_core_mode != hud_core_mode_watch:
-                    print(
-                        f"{CLUSTER_CORE_MODE_PARAM} changed from "
-                        f"{hud_core_mode_watch} to {next_hud_core_mode}; exiting for restart",
-                        flush=True,
-                    )
-                    break
-                next_hud_priority = hud_priority_param_reader.read() if hud_priority_param_reader is not None else None
-                if next_hud_priority is not None and next_hud_priority != hud_priority_watch:
-                    print(
-                        f"{CLUSTER_PRIORITY_PARAM} changed from "
-                        f"{hud_priority_watch} to {next_hud_priority}; exiting for restart",
-                        flush=True,
-                    )
-                    break
                 if hud_debug_param_reader is not None:
                     next_hud_debug_mode = hud_debug_param_reader.read_mode()
                     if next_hud_debug_mode != active_hud_debug_mode:
@@ -1161,21 +1302,14 @@ def run_demo(
                         active_hud_debug_mode = next_hud_debug_mode
                         if live_source is not None:
                             live_source.set_hud_debug_mode(active_hud_debug_mode)
-                if hud_output_gate_param_reader is not None and not hud_output_gate_param_reader.allowed():
-                    print(
-                        f"{CLUSTER_HUD_DEBUG_PARAM}=0 and IsOnroad=0; "
-                        "exiting to turn off cluster HUD output",
-                        flush=True,
-                    )
-                    break
                 next_hud_mode_param_read = now + HUD_MODE_PARAM_POLL_SECONDS
-            if live_fps_param_reader is not None and now >= next_fps_param_read:
-                next_target_fps = live_fps_param_reader.read()
+            if usb_fps_reader is not None and now >= next_fps_param_read:
+                next_target_fps = usb_fps_reader.read()
                 if next_target_fps != target_fps:
                     next_h264_encoder_fps = resolved_h264_encoder_fps(next_target_fps, usb_h264_fps)
                     if h264_pipeline is not None and next_h264_encoder_fps != h264_pipeline.fps:
                         print(
-                            f"{CLUSTER_LIVE_FPS_PARAM} changed H264 encoder FPS "
+                            f"USB display FPS changed H264 encoder FPS "
                             f"from {h264_pipeline.fps} to {next_h264_encoder_fps}; exiting for restart",
                             flush=True,
                         )
@@ -1184,14 +1318,9 @@ def run_demo(
                     frame_interval = 1.0 / target_fps if target_fps > 0 else 0.0
                     renderer.set_target_fps(max(0, int(round(target_fps))))
                     fps_text = "uncapped" if target_fps == 0 else f"{target_fps:.1f} Hz"
-                    print(f"{CLUSTER_LIVE_FPS_PARAM} updated: {fps_text}", flush=True)
+                    print(f"USB display FPS updated: {fps_text}", flush=True)
                     if usb_display is not None and usb_display_fps_auto:
-                        next_display_fps = resolved_usb_display_fps(
-                            None,
-                            usb_codec,
-                            target_fps,
-                            usb_h264_fps,
-                        )
+                        next_display_fps = int(target_fps)
                         if usb_display.set_display_fps(next_display_fps):
                             print(f"TURZX display FPS updated: {next_display_fps}", flush=True)
                 next_fps_param_read = now + FPS_PARAM_POLL_SECONDS
@@ -1212,7 +1341,22 @@ def run_demo(
             if live_source is not None:
                 profile_stage = time.perf_counter()
                 state = live_source.update()
-                center_clock_text = time.strftime("%H:%M:%S")
+                scheduler.update(
+                    live_source.onroad_state() is True,
+                    child_pid=h264_pipeline.encoder_pid if h264_pipeline is not None else None,
+                )
+                if (
+                    hud_output_gate_param_reader is not None
+                    and live_source.onroad_state() is False
+                    and hud_output_gate_param_reader.read_mode() == 0
+                ):
+                    print(
+                        f"{CLUSTER_HUD_DEBUG_PARAM}=0 and deviceState.started=0; "
+                        "exiting to turn off cluster HUD output",
+                        flush=True,
+                    )
+                    break
+                center_clock_text = time.strftime("%H:%M:%S") if active_clock_visible else None
                 profile.add_samples(live_source.profile_samples())
                 profile.add_elapsed("source.live_update", profile_stage)
             elif input_mode == "navi" and navi_source is not None:
@@ -1345,11 +1489,12 @@ def run_demo(
                             playback_seconds = 0.0
 
                 route_source.corner_lateral_offset_m = route_active_corner_lateral_offset_m
-                keep_camera_video = active_camera_view_mode == CLUSTER_CAMERA_VIEW_MODE_ROAD_CAMERA
+                keep_camera_video = cluster_camera_view_is_road_camera(active_camera_view_mode)
                 state = route_source.state_at(
                     playback_seconds,
                     route_loop,
                     include_overlay=active_route_overlay_mode != "off" or keep_camera_video,
+                    camera_view_mode=active_camera_view_mode,
                 )
                 state = replace(
                     state,
@@ -1420,7 +1565,7 @@ def run_demo(
                 profile.add_elapsed("source.navi_overlay_update", profile_stage)
 
             if live_source is None:
-                center_clock_text = state.center_clock_text
+                center_clock_text = state.center_clock_text if active_clock_visible else None
 
             cluster_core_usage_text = None
             if cluster_core_usage_sampler is not None:
@@ -1459,6 +1604,18 @@ def run_demo(
                     auto_enabled=usb_brightness_auto_enabled,
                 )
                 usb_display.set_brightness(next_usb_brightness)
+                next_orientation = usb_orientation_param_reader.read()
+                if next_orientation in (0, 2) and next_orientation != active_orientation:
+                    if h264_pipeline is not None and hud_mode_watch is not None:
+                        print(
+                            f"{CLUSTER_ORIENTATION_PARAM} changed from "
+                            f"{active_orientation} to {next_orientation}; exiting for H264 restart",
+                            flush=True,
+                        )
+                        break
+                    if usb_display.set_orientation(next_orientation):
+                        active_orientation = next_orientation
+                        print(f"{CLUSTER_ORIENTATION_PARAM} updated: {active_orientation}", flush=True)
                 next_brightness_param_read = brightness_now + BRIGHTNESS_PARAM_POLL_SECONDS
 
             if output_mode in ("window", "both"):
@@ -1753,34 +1910,45 @@ def run_demo(
                 report_frames = 0
                 last_report_time = now
     finally:
-        if signal_installed:
-            signal.signal(signal.SIGTERM, previous_sigterm_handler)
-        if gc_hook is not None:
+        try:
+            # Restore even if a later native-resource close raises an exception.
+            restore_gc_after_run(previous_gc_thresholds)
+            if usb_display is not None:
+                _set_cluster_hud_connected(False)
+            scheduler.update(False, force=True, child_pid=h264_pipeline.encoder_pid if h264_pipeline is not None else None)
+            if signal_installed:
+                signal.signal(signal.SIGTERM, previous_sigterm_handler)
+            if gc_hook is not None:
+                try:
+                    gc.callbacks.remove(gc_hook)
+                except ValueError:
+                    pass
+            network_address_provider.close()
+            if cluster_core_usage_sampler is not None:
+                cluster_core_usage_sampler.close()
+            renderer.release_nv12_dmabuf_output()
+            if h264_pipeline is not None:
+                h264_pipeline.close()
+            if usb_pipeline is not None:
+                usb_pipeline.close()
+            if controller is not None:
+                controller.close()
+            if route_tools_window is not None:
+                route_tools_window.close()
+            if route_source is not None:
+                route_source.close()
+            if live_source is not None:
+                live_source.close()
+            if navi_source is not None:
+                navi_source.close()
+        finally:
+            # A transport close may wait or receive the manager's SIGINT. Release
+            # graphics first, even if an earlier cleanup step was interrupted.
             try:
-                gc.callbacks.remove(gc_hook)
-            except ValueError:
-                pass
-        network_address_provider.close()
-        if cluster_core_usage_sampler is not None:
-            cluster_core_usage_sampler.close()
-        renderer.release_nv12_dmabuf_output()
-        if h264_pipeline is not None:
-            h264_pipeline.close()
-        if usb_pipeline is not None:
-            usb_pipeline.close()
-        if controller is not None:
-            controller.close()
-        if route_tools_window is not None:
-            route_tools_window.close()
-        if route_source is not None:
-            route_source.close()
-        if live_source is not None:
-            live_source.close()
-        if navi_source is not None:
-            navi_source.close()
-        if usb_display is not None:
-            usb_display.close()
-        renderer.close()
+                renderer.close()
+            finally:
+                if usb_display is not None:
+                    usb_display.close()
 
 
 def parse_args() -> argparse.Namespace:
@@ -1791,7 +1959,7 @@ def parse_args() -> argparse.Namespace:
         default=None,
         help=(
             "Target refresh rate. Use 0 for uncapped/as-fast-as-possible. "
-            f"When omitted, CLI runs read {CLUSTER_LIVE_FPS_PARAM}; mode 0 keeps the default cap behavior."
+            "Live USB output on devices is fixed at 10 FPS, or 5 FPS with eGPU."
         ),
     )
     parser.add_argument(
@@ -1948,6 +2116,13 @@ def parse_args() -> argparse.Namespace:
         ),
     )
     parser.add_argument(
+        "--usb-h264-ffmpeg-threads",
+        type=int,
+        choices=range(17),
+        default=0,
+        help="libx264 encoder and conversion threads (0: automatic; 1: minimum CPU concurrency).",
+    )
+    parser.add_argument(
         "--usb-h264-device",
         default=DEFAULT_H264_DEVICE,
         help=f"V4L2 hardware encoder device path. Default: {DEFAULT_H264_DEVICE}.",
@@ -2097,6 +2272,15 @@ def parse_args() -> argparse.Namespace:
         help="Route log type to read. rlog has full corner radar data; qlog is faster but downsampled.",
     )
     parser.add_argument(
+        "--route-corner-source",
+        choices=ROUTE_CORNER_SOURCE_CHOICES,
+        default=ROUTE_CORNER_SOURCE_LIVE,
+        help=" ".join((
+            "Corner-radar replay source. live uses recorded liveTracks;",
+            "stable reconstructs physical tracks from raw CAN; raw displays untracked CAN slots.",
+        )),
+    )
+    parser.add_argument(
         "--route-overlay",
         choices=("compact", "full", "off"),
         default="compact",
@@ -2111,9 +2295,17 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--camera-view-mode",
         type=int,
-        choices=(0, 1, 2),
+        choices=(0, 1, 2, 3, 4),
         default=None,
-        help=f"Camera view override. Default reads {CLUSTER_CAMERA_VIEW_MODE_PARAM}; mode 2 is camera.",
+        help=f"Camera view override. Default reads {CLUSTER_CAMERA_VIEW_MODE_PARAM}; 2 is narrow, 3 is wide, and 4 switches by speed.",
+    )
+    parser.add_argument(
+        "--panel-layout",
+        default=None,
+        help=(
+            "Panel layout override: driving-left (default) or driving-right. "
+            f"Default reads {CLUSTER_PANEL_LAYOUT_PARAM}."
+        ),
     )
     parser.add_argument(
         "--theme",
@@ -2122,9 +2314,29 @@ def parse_args() -> argparse.Namespace:
         help=f"HUD theme override. Default reads {CLUSTER_THEME_PARAM}: 0 auto, 1 dark, 2 light.",
     )
     parser.add_argument(
+        "--language",
+        choices=("ko", "en"),
+        default=None,
+        help="Cluster text language override. Default follows LanguageSetting.",
+    )
+    unit_group = parser.add_mutually_exclusive_group()
+    unit_group.add_argument(
+        "--metric",
+        dest="is_metric",
+        action="store_true",
+        help="Show speeds and distances in km/h, m, and km.",
+    )
+    unit_group.add_argument(
+        "--imperial",
+        dest="is_metric",
+        action="store_false",
+        help="Show speeds and distances in mph, ft, and mi.",
+    )
+    parser.set_defaults(is_metric=None)
+    parser.add_argument(
         "--screen-mode",
         default=None,
-        help=f"HUD screen override such as default, navi, or navi-debug. Default reads {CLUSTER_SCREEN_MODE_PARAM}.",
+        help=f"HUD screen override: 3d-fullscreen, default, debug-system, trip-report, or navi; default reads {CLUSTER_SCREEN_MODE_PARAM}.",
     )
     parser.add_argument(
         "--cluster-hud-mode",
@@ -2134,18 +2346,6 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument(
         "--cluster-hud-encoder",
-        type=int,
-        default=None,
-        help=argparse.SUPPRESS,
-    )
-    parser.add_argument(
-        "--cluster-hud-core-mode",
-        type=int,
-        default=None,
-        help=argparse.SUPPRESS,
-    )
-    parser.add_argument(
-        "--cluster-hud-priority",
         type=int,
         default=None,
         help=argparse.SUPPRESS,
@@ -2235,6 +2435,7 @@ def parse_args() -> argparse.Namespace:
     args.fps_from_cli = args.fps is not None
     args.usb_codec_from_cli = option_present(raw_args, "--usb-codec")
     args.usb_h264_backend_from_cli = option_present(raw_args, "--usb-h264-backend")
+    args.usb_h264_rate_control_from_cli = option_present(raw_args, "--usb-h264-rate-control")
     args.usb_h264_ffmpeg_encoder_from_cli = option_present(raw_args, "--usb-h264-ffmpeg-encoder")
     if args.fps is None:
         args.fps = DEFAULT_FPS
@@ -2304,6 +2505,34 @@ def parse_args() -> argparse.Namespace:
     return args
 
 
+def resolve_usb_output_rate(args: argparse.Namespace):
+    target_fps = args.fps
+    fps_source = "--fps" if args.fps_from_cli else "default"
+    usb_fps_reader = None
+    usb_output_enabled = args.output in ("usb", "both")
+    if TICI and args.input == "live" and usb_output_enabled:
+        usb_fps_reader = ClusterUsbFpsReader()
+        target_fps = usb_fps_reader.read()
+        fps_source = "fixed USB policy"
+    elif usb_output_enabled and args.usb_codec == "h264" and not args.fps_from_cli:
+        target_fps = float(args.usb_h264_fps)
+        fps_source = "--usb-h264-fps"
+    usb_display_fps = (
+        resolved_usb_display_fps(
+            args.usb_display_fps,
+            args.usb_codec,
+            target_fps,
+            args.usb_h264_fps,
+        )
+        if usb_output_enabled
+        else 0
+    )
+    if usb_fps_reader is not None:
+        usb_display_fps = int(target_fps)
+    usb_display_fps_auto = usb_fps_reader is not None or (usb_output_enabled and args.usb_display_fps is None and args.usb_codec == "h264")
+    return target_fps, fps_source, usb_fps_reader, usb_display_fps, usb_display_fps_auto
+
+
 def main(*, exit_on_error: bool = True) -> None:
     args = parse_args()
     if args.output in ("usb", "both") and not TICI:
@@ -2317,36 +2546,7 @@ def main(*, exit_on_error: bool = True) -> None:
     encoder_source = apply_cluster_encoder_param(args)
     if args.usb_async and args.usb_codec != "jpeg":
         raise SystemExit("--usb-async only supports --usb-codec jpeg")
-    target_fps = args.fps
-    fps_source = "--fps" if args.fps_from_cli else "default"
-    live_fps_param_reader = None
-    if not args.fps_from_cli:
-        fps_param_reader = ClusterLiveFpsParamReader()
-        param_fps = fps_param_reader.read()
-        if args.input == "live" or param_fps > 0:
-            live_fps_param_reader = fps_param_reader
-            target_fps = param_fps
-            fps_source = CLUSTER_LIVE_FPS_PARAM
-    if (
-        args.output in ("usb", "both")
-        and args.usb_codec == "h264"
-        and not args.fps_from_cli
-        and live_fps_param_reader is None
-    ):
-        target_fps = float(args.usb_h264_fps)
-        fps_source = "--usb-h264-fps"
-    usb_output_enabled = args.output in ("usb", "both")
-    usb_display_fps = (
-        resolved_usb_display_fps(
-            args.usb_display_fps,
-            args.usb_codec,
-            target_fps,
-            args.usb_h264_fps,
-        )
-        if usb_output_enabled
-        else 0
-    )
-    usb_display_fps_auto = usb_output_enabled and args.usb_display_fps is None and args.usb_codec == "h264"
+    target_fps, fps_source, usb_fps_reader, usb_display_fps, usb_display_fps_auto = resolve_usb_output_rate(args)
     usb_h264_bitrate = resolved_usb_h264_bitrate(args.usb_h264_bitrate, target_fps, args.usb_h264_fps)
     usb_h264_bitrate_auto = args.usb_h264_bitrate.strip().lower() == "auto"
     brightness_param_reader = None
@@ -2391,7 +2591,7 @@ def main(*, exit_on_error: bool = True) -> None:
         run_demo(
             args.duration,
             target_fps,
-            live_fps_param_reader,
+            usb_fps_reader,
             args.input,
             args.navi_host,
             args.navi_port,
@@ -2443,9 +2643,11 @@ def main(*, exit_on_error: bool = True) -> None:
             args.usb_fast_drain_timeout_ms,
             args.route,
             args.route_log,
+            args.route_corner_source,
             args.route_overlay,
             args.route_tools,
             args.camera_view_mode,
+            args.panel_layout,
             args.route_loop,
             args.route_pause_on_cutin,
             args.route_replay_speed,
@@ -2463,8 +2665,9 @@ def main(*, exit_on_error: bool = True) -> None:
             args.screen_mode,
             args.cluster_hud_mode,
             args.cluster_hud_encoder,
-            args.cluster_hud_core_mode,
-            args.cluster_hud_priority,
+            args.language,
+            args.is_metric,
+            usb_h264_ffmpeg_threads=args.usb_h264_ffmpeg_threads,
         )
     except KeyboardInterrupt:
         print("\nStopped.")

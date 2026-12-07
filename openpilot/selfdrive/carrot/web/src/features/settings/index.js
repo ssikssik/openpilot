@@ -1,4 +1,5 @@
 import { createSettingsAuxLoaders, createSettingsSnapshotLoader } from "./api.js";
+import * as units from "./units.js";
 import { createSettingsAuxState } from "./aux_state.js";
 import { createSettingsCatalogState } from "./catalog.js";
 import {
@@ -9,6 +10,23 @@ import {
   SETTING_DERIVED_IDS,
 } from "./derived_model.js";
 import { createSettingsEntryController } from "./entry_controller.js";
+import {
+  createSettingDocumentationClient,
+  normalizeSettingDocLanguage,
+  resolveSettingDocumentationIndexUrl,
+} from "./documentation.js";
+import {
+  createSettingContextPanel,
+  resolveSettingContextTabIndex,
+  SETTING_CONTEXT_HISTORY_FETCH_LIMIT,
+  SETTING_CONTEXT_HISTORY_PREVIEW_LIMIT,
+  SETTING_CONTEXT_TABS,
+} from "./context_panel.js";
+import {
+  createSettingDocumentationView,
+  renderSettingDocumentationAst,
+  settingDocumentationPlainText,
+} from "./documentation_renderer.js";
 import {
   CHANGE_SOURCE_LABEL_KEYS,
   formatChangeTimestamp,
@@ -32,6 +50,10 @@ import { renderFingerprintSummary } from "./fingerprint/fingerprint_summary.js";
 import { collectRestoredValues, selectProfileApplyValues } from "./profiles/apply_plan.js";
 import { getSettingRiskLevel, renderSettingRiskBadge } from "./risk.js";
 import { highlightSearchText } from "./search/highlight.js";
+import { filterSettingSearchEntries, isProfileSearchScope, normalizeSearchScope } from "./search/entries.js";
+import { renderSettingSearchResults } from "./search/results.js";
+import { createSettingSearchPanelView } from "./search/panel.js";
+import { createSettingInlineSearchView } from "./search/inline.js";
 import {
   appendSettingsItemSection,
   createSettingsGroupRenderPlan,
@@ -41,6 +63,8 @@ import {
 } from "./dom_renderer.js";
 import { createSettingsStore } from "./store.js";
 import { createSettingValueCache } from "./value_cache.js";
+import { installSettingsExtensionRegistry } from "./extensions/registry.js";
+import { registerOnnxVisionSettingsExtension } from "./extensions/onnx_vision/index.js";
 
 const installedTargets = new WeakMap();
 
@@ -62,12 +86,19 @@ export function installSettingsRuntimeFacade(target = globalThis, options = {}) 
     now: options.now,
   });
   const aux = createSettingsAuxState(options.auxLoaders || createSettingsAuxLoaders(normalizedTarget));
+  const extensions = installSettingsExtensionRegistry(normalizedTarget);
+  registerOnnxVisionSettingsExtension(extensions);
+  const documentation = createSettingDocumentationClient({
+    fetchImpl: typeof normalizedTarget.fetch === "function" ? normalizedTarget.fetch.bind(normalizedTarget) : null,
+    indexUrl: resolveSettingDocumentationIndexUrl(),
+  });
   const derivedModelMemo = createSettingsDerivedModelMemo();
   store.subscribe((state) => {
     if (state.status === "ready" && state.snapshot) aux.hydrateSnapshot(state.snapshot);
   });
 
   const runtime = Object.freeze({
+    units,
     store,
     aux,
     catalog: createSettingsCatalogState(),
@@ -79,11 +110,35 @@ export function installSettingsRuntimeFacade(target = globalThis, options = {}) 
       ids: SETTING_DERIVED_IDS,
     }),
     entry: Object.freeze({ createController: createSettingsEntryController }),
+    docs: Object.freeze({
+      load: documentation.load,
+      clear: documentation.clear,
+      diagnostics: documentation.diagnostics,
+      normalizeLanguage: normalizeSettingDocLanguage,
+      createView: createSettingDocumentationView,
+      renderAst: renderSettingDocumentationAst,
+      plainText: settingDocumentationPlainText,
+    }),
+    context: Object.freeze({
+      create: createSettingContextPanel,
+      resolveTabIndex: resolveSettingContextTabIndex,
+      tabs: SETTING_CONTEXT_TABS,
+      historyFetchLimit: SETTING_CONTEXT_HISTORY_FETCH_LIMIT,
+      historyPreviewLimit: SETTING_CONTEXT_HISTORY_PREVIEW_LIMIT,
+    }),
     profiles: Object.freeze({
       selectApplyValues: selectProfileApplyValues,
       collectRestoredValues,
     }),
-    search: Object.freeze({ highlight: highlightSearchText }),
+    search: Object.freeze({
+      highlight: highlightSearchText,
+      filterEntries: filterSettingSearchEntries,
+      isProfileScope: isProfileSearchScope,
+      normalizeScope: normalizeSearchScope,
+      renderResults: renderSettingSearchResults,
+      createPanel: createSettingSearchPanelView,
+      createInline: createSettingInlineSearchView,
+    }),
     fingerprint: Object.freeze({ renderSummary: renderFingerprintSummary }),
     risk: Object.freeze({ level: getSettingRiskLevel, renderBadge: renderSettingRiskBadge }),
     popular: Object.freeze({
@@ -111,6 +166,7 @@ export function installSettingsRuntimeFacade(target = globalThis, options = {}) 
       renderGroupList: renderSettingsGroupList,
     }),
     values: createSettingValueCache(),
+    extensions,
   });
   const installation = Object.freeze({ store, runtime });
 

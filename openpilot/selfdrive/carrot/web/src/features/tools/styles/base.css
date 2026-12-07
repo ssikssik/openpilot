@@ -32,6 +32,11 @@
   --tools-console-divider: color-mix(in srgb, var(--md-outline-var) 24%, transparent);
   --tools-log-scroll-gap: 6px;
   --tools-detail-scroll-gap: 8px;
+  --tools-scrollbar-content-gap: 8px;
+  --tools-content-end-gap: max(
+    var(--tools-page-gutter-block),
+    env(safe-area-inset-bottom, 0px)
+  );
   display: flex;
   flex-direction: column;
   position: relative;
@@ -39,7 +44,8 @@
   height: var(--tools-page-height);
   max-height: var(--tools-page-height);
   box-sizing: border-box;
-  padding-block: var(--tools-page-gutter-block);
+  padding-block-start: var(--tools-page-gutter-block);
+  padding-block-end: 0;
   padding-inline: var(--tools-page-gutter-inline);
   background: var(--tools-console-bg);
   overflow: visible;
@@ -58,7 +64,7 @@
   min-height: 30px;
   max-height: 30px;
   display: grid;
-  grid-template-columns: minmax(0, 1fr);
+  grid-template-columns: auto minmax(0, 1fr);
   align-items: center;
   gap: 16px;
   overflow: visible;
@@ -112,6 +118,23 @@
 }
 
 .tools-meta__info {
+  display: none;
+}
+
+.tools-meta__update {
+  /* Left slot, log-title position: never truncated, no shrink. */
+  max-width: none;
+  overflow: visible;
+  white-space: nowrap;
+  text-align: left;
+  color: color-mix(in srgb, var(--md-on-surface-var) 82%, transparent);
+  font-size: 12px;
+  font-weight: 750;
+  font-variant-numeric: tabular-nums;
+  pointer-events: none;
+}
+
+.tools-meta__update[hidden] {
   display: none;
 }
 
@@ -238,11 +261,15 @@
   overflow-wrap: anywhere;
 }
 
-.web-settings-group__body {
+.web-settings-group__body,
+.web-settings-list {
   display: grid;
   grid-auto-rows: max-content;
   gap: var(--sp-sm);
   align-content: start;
+}
+
+.web-settings-group__body {
   flex: 1 1 auto;
   min-height: 0;
   max-height: none;
@@ -293,7 +320,16 @@
   gap: 3px;
 }
 
+.web-settings-row__title-line {
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--sp-xs) var(--sp-sm);
+}
+
 .web-settings-row__title {
+  min-width: 0;
   color: var(--md-on-surface);
   font-size: var(--fs-body-sm);
   font-weight: 800;

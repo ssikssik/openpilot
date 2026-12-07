@@ -12,6 +12,8 @@ import pytest
 
 
 CLUSTER_DIR = Path(__file__).resolve().parents[1] / "cluster"
+CLUSTER_MAIN_PATH = CLUSTER_DIR / "main.py"
+LOGGERD_SCONSCRIPT = Path(__file__).resolve().parents[3] / "system" / "loggerd" / "SConscript"
 sys.path.insert(0, str(CLUSTER_DIR))
 
 from cluster_git_status import GitBranchStatusProvider
@@ -27,6 +29,21 @@ import cluster_renderer
 from cluster_live import standby_state
 from cluster_renderer import ClusterUiRenderer
 from cluster_usb_display import product_id_for_hud_mode
+
+
+def test_loggerd_builds_cluster_h264_bridges_on_tici():
+  source = LOGGERD_SCONSCRIPT.read_text(encoding="utf-8")
+
+  assert 'if arch in ("aarch64", "larch64"):' in source
+  assert "'cluster_h264_encoder_bridge'" in source
+  assert "'cluster_h264_decoder_bridge'" in source
+
+
+def test_managed_h264_orientation_change_requests_restart():
+  source = CLUSTER_MAIN_PATH.read_text(encoding="utf-8")
+
+  assert "if h264_pipeline is not None and hud_mode_watch is not None:" in source
+  assert "exiting for H264 restart" in source
 
 
 def test_tici_decoded_buffer_releases_fd_and_capture_lease_once():
@@ -91,6 +108,163 @@ def _import_cluster_autorun(monkeypatch):
   return cluster_autorun
 
 
+def test_cluster_autorun_output_gate_preserves_debug_override(monkeypatch):
+  cluster_autorun = _import_cluster_autorun(monkeypatch)
+
+  class FakeParams:
+    def __init__(self, onroad, debug):
+      self.onroad = onroad
+      self.debug = debug
+
+    def get_bool(self, name):
+      assert name == cluster_autorun.IS_ONROAD_PARAM
+      return self.onroad
+
+    def get_int(self, name):
+      assert name == cluster_autorun.HUD_DEBUG_PARAM
+      return self.debug
+
+  assert not cluster_autorun._hud_output_allowed(FakeParams(False, 0))
+  assert cluster_autorun._hud_output_allowed(FakeParams(False, 1))
+  assert cluster_autorun._hud_output_allowed(FakeParams(True, 0))
+  assert cluster_autorun.HUD_CHECK_INTERVAL_S == 0.1
+
+
+def test_cluster_autorun_restarts_without_delay_after_orientation_change(monkeypatch):
+  cluster_autorun = _import_cluster_autorun(monkeypatch)
+  usb_display_module = importlib.import_module("cluster_usb_display")
+  values = {
+    cluster_autorun.HUD_PARAM: 1,
+    cluster_autorun.HUD_DEBUG_PARAM: 1,
+    cluster_autorun.HUD_ENCODER_PARAM: cluster_autorun.ENCODER_HARDWARE,
+    cluster_autorun.HUD_ORIENTATION_PARAM: 0,
+  }
+  runs = []
+
+  class FakeParams:
+    def get_int(self, name):
+      return values[name]
+
+    def get_bool(self, name):
+      assert name == cluster_autorun.USBGPU_ACTIVE_PARAM
+      return False
+
+    def put_bool_nonblocking(self, _name, _value):
+      return None
+
+  def run_cluster_once(*_args, **_kwargs):
+    runs.append(values[cluster_autorun.HUD_ORIENTATION_PARAM])
+    if len(runs) == 1:
+      values[cluster_autorun.HUD_ORIENTATION_PARAM] = 2
+    else:
+      values[cluster_autorun.HUD_PARAM] = 0
+
+  monkeypatch.setattr(cluster_autorun, "Params", FakeParams)
+  monkeypatch.setattr(cluster_autorun, "_configure_autorun_locale", lambda: None)
+  realtime_module = types.ModuleType("openpilot.common.realtime")
+  realtime_module.drop_realtime = lambda: None
+  monkeypatch.setitem(sys.modules, "openpilot.common.realtime", realtime_module)
+  monkeypatch.setattr(cluster_autorun, "_hud_output_allowed", lambda _params: True)
+  monkeypatch.setattr(cluster_autorun, "_wait_for_usbgpu_startup", lambda _params, **_kwargs: None)
+  monkeypatch.setattr(cluster_autorun, "_run_cluster_once", run_cluster_once)
+  monkeypatch.setattr(
+    usb_display_module,
+    "find_supported_usb_product",
+    lambda expected_product_id: expected_product_id,
+  )
+  monkeypatch.setattr(
+    cluster_autorun.time,
+    "sleep",
+    lambda _seconds: pytest.fail("orientation restart must not wait for the retry delay"),
+  )
+
+  try:
+    cluster_autorun.main()
+    assert runs == [0, 2]
+  finally:
+    sys.modules.pop("openpilot.selfdrive.carrot.cluster_autorun", None)
+
+
+def test_cluster_autorun_waits_for_first_egpu_output_before_usb_display(monkeypatch):
+  cluster_autorun = _import_cluster_autorun(monkeypatch)
+  clock = [0.0]
+  states = [
+    {
+      cluster_autorun.USBGPU_LOADING_PARAM: True,
+      cluster_autorun.USBGPU_ACTIVE_PARAM: True,
+      cluster_autorun.USBGPU_STARTUP_FAILED_PARAM: False,
+    },
+    {
+      cluster_autorun.USBGPU_LOADING_PARAM: False,
+      cluster_autorun.USBGPU_ACTIVE_PARAM: True,
+      cluster_autorun.USBGPU_STARTUP_FAILED_PARAM: False,
+    },
+  ]
+  state_index = [0]
+
+  class FakeParams:
+    def get_bool(self, name):
+      if name == cluster_autorun.USBGPU_HARDWARE_SEEN_PARAM:
+        return True
+      return states[state_index[0]][name]
+
+  monkeypatch.setattr(cluster_autorun, "_usbgpu_startup_expected", lambda: True)
+  monkeypatch.setattr(cluster_autorun.time, "monotonic", lambda: clock[0])
+
+  def advance(seconds):
+    clock[0] += seconds
+    state_index[0] = min(state_index[0] + 1, len(states) - 1)
+
+  monkeypatch.setattr(cluster_autorun.time, "sleep", advance)
+
+  cluster_autorun._wait_for_usbgpu_startup(FakeParams())
+
+  assert state_index[0] == 1
+  assert clock[0] == pytest.approx(
+    cluster_autorun.USBGPU_STARTUP_POLL_S + cluster_autorun.USBGPU_DISPLAY_STABILIZE_S,
+  )
+
+
+def test_cluster_autorun_skips_egpu_gate_for_unrelated_usb_display(monkeypatch):
+  cluster_autorun = _import_cluster_autorun(monkeypatch)
+
+  class FakeParams:
+    def get_bool(self, name):
+      assert name == cluster_autorun.USBGPU_HARDWARE_SEEN_PARAM
+      return False
+
+  monkeypatch.setattr(cluster_autorun, "_usbgpu_startup_expected", lambda: False)
+  monkeypatch.setattr(
+    cluster_autorun.time,
+    "sleep",
+    lambda _seconds: pytest.fail("non-eGPU systems must not wait for the startup gate"),
+  )
+
+  cluster_autorun._wait_for_usbgpu_startup(FakeParams())
+
+
+def test_cluster_autorun_releases_usb_display_after_egpu_fallback(monkeypatch):
+  cluster_autorun = _import_cluster_autorun(monkeypatch)
+
+  class FakeParams:
+    def get_bool(self, name):
+      return {
+        cluster_autorun.USBGPU_HARDWARE_SEEN_PARAM: True,
+        cluster_autorun.USBGPU_LOADING_PARAM: False,
+        cluster_autorun.USBGPU_ACTIVE_PARAM: False,
+        cluster_autorun.USBGPU_STARTUP_FAILED_PARAM: True,
+      }[name]
+
+  monkeypatch.setattr(cluster_autorun, "_usbgpu_startup_expected", lambda: True)
+  monkeypatch.setattr(
+    cluster_autorun.time,
+    "sleep",
+    lambda _seconds: pytest.fail("failed eGPU startup must release the USB display gate"),
+  )
+
+  cluster_autorun._wait_for_usbgpu_startup(FakeParams())
+
+
 def _new_h264_pipeline() -> H264UsbPipeline:
   return H264UsbPipeline(
     usb_display=types.SimpleNamespace(),
@@ -117,22 +291,6 @@ def _new_h264_pipeline() -> H264UsbPipeline:
   )
 
 
-def test_cluster_autorun_uses_selected_affinity(monkeypatch):
-  module_name = "openpilot.selfdrive.carrot.cluster_autorun"
-  cluster_autorun = _import_cluster_autorun(monkeypatch)
-  affinity_calls = []
-  monkeypatch.setattr(cluster_autorun, "_cluster_realtime_cores", lambda: [1, 2, 3, 4])
-  monkeypatch.setattr(
-    cluster_autorun,
-    "_set_current_process_affinity",
-    lambda cores: affinity_calls.append(cores) or cores,
-  )
-
-  try:
-    cluster_autorun._configure_autorun_affinity()
-    assert affinity_calls == [[1, 2, 3, 4]]
-  finally:
-    sys.modules.pop(module_name, None)
 
 
 def test_cluster_hud_mode_two_has_no_usb_product_mapping():
@@ -141,19 +299,61 @@ def test_cluster_hud_mode_two_has_no_usb_product_mapping():
 
 
 @pytest.mark.parametrize("legacy_realtime_env", ("0", "1"))
-def test_cluster_run_always_applies_core_mode_and_priority(monkeypatch, legacy_realtime_env):
+def test_cluster_run_drops_realtime_before_affinity_despite_legacy_overrides(monkeypatch, legacy_realtime_env):
+  hardware_module = types.ModuleType("openpilot.system.hardware")
+  hardware_module.TICI = False
+  monkeypatch.setitem(sys.modules, "openpilot.system.hardware", hardware_module)
   cluster_run = importlib.import_module("openpilot.selfdrive.carrot.cluster_run")
   realtime_module = types.ModuleType("openpilot.common.realtime")
   calls = []
-  realtime_module.config_realtime_process = lambda cores, priority: calls.append((cores, priority))
+  realtime_module.drop_realtime = lambda: calls.append("SCHED_OTHER")
+  realtime_module.set_core_affinity = lambda cores: calls.append(cores)
   monkeypatch.setitem(sys.modules, "openpilot.common.realtime", realtime_module)
   monkeypatch.setenv("CLUSTER_REALTIME", legacy_realtime_env)
-  monkeypatch.setattr(cluster_run, "_resolved_realtime_cores", lambda: [1, 2, 3, 4])
-  monkeypatch.setattr(cluster_run, "_resolved_realtime_priority", lambda: 37)
+  monkeypatch.setenv("CLUSTER_REALTIME_PRIORITY", "99")
+  import openpilot.common.display_scheduling as scheduling
+  monkeypatch.setattr(scheduling, "DisplayScheduler", lambda core, **kw: types.SimpleNamespace(update=lambda onroad, **opts: calls.append((core, onroad))))
 
   cluster_run.configure_cluster_scheduling()
 
-  assert calls == [([1, 2, 3, 4], 37)]
+  assert calls == ["SCHED_OTHER", (4, False)]
+
+
+def test_cluster_run_stops_if_dropping_realtime_fails(monkeypatch):
+  hardware_module = types.ModuleType("openpilot.system.hardware")
+  hardware_module.TICI = False
+  monkeypatch.setitem(sys.modules, "openpilot.system.hardware", hardware_module)
+  cluster_run = importlib.import_module("openpilot.selfdrive.carrot.cluster_run")
+  realtime_module = types.ModuleType("openpilot.common.realtime")
+
+  def fail_drop():
+    raise PermissionError("scheduler denied")
+
+  realtime_module.drop_realtime = fail_drop
+  realtime_module.set_core_affinity = lambda _cores: pytest.fail("must stop before affinity or renderer setup")
+  monkeypatch.setitem(sys.modules, "openpilot.common.realtime", realtime_module)
+  with pytest.raises(PermissionError, match="scheduler denied"):
+    cluster_run.configure_cluster_scheduling()
+
+
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="requires Linux scheduler APIs")
+def test_cluster_worker_inherits_normal_linux_policy(monkeypatch):
+  import threading
+
+  cluster_run = importlib.import_module("openpilot.selfdrive.carrot.cluster_run")
+  realtime_module = importlib.import_module("openpilot.common.realtime")
+  monkeypatch.setattr(realtime_module, "PC", False)
+  import openpilot.system.hardware as hardware
+  monkeypatch.setattr(hardware, "TICI", False)
+  cluster_run.configure_cluster_scheduling()
+  policies = []
+  worker = threading.Thread(target=lambda: policies.append((os.sched_getscheduler(0), os.sched_getparam(0).sched_priority)))
+  worker.start()
+  worker.join(timeout=2)
+  assert not worker.is_alive()
+  assert policies == [(os.SCHED_OTHER, 0)]
 
 
 def test_git_status_remote_disabled_never_starts_git_worker(tmp_path, monkeypatch):
@@ -448,6 +648,7 @@ def test_cluster_autorun_falls_back_only_for_h264_initialization(monkeypatch):
       raise H264PipelineInitializationError("native initialization failed")
 
   cluster_run.main = run_cluster
+  cluster_run.configure_cluster_graphics = lambda: None
   monkeypatch.setattr(carrot_package, "cluster_run", cluster_run, raising=False)
   monkeypatch.setitem(sys.modules, "selfdrive.carrot.cluster_run", cluster_run)
   monkeypatch.setattr(
@@ -459,8 +660,6 @@ def test_cluster_autorun_falls_back_only_for_h264_initialization(monkeypatch):
   cluster_autorun._run_cluster_once(
     hud_mode=0,
     encoder_mode=cluster_autorun.ENCODER_AUTO,
-    core_mode=0,
-    priority=10,
   )
 
   assert calls[0][calls[0].index("--usb-h264-backend") + 1] == "native"
@@ -486,14 +685,27 @@ def test_cluster_autorun_leaves_navi_server_owned_by_standalone_process(monkeypa
     hud_mode=0,
     configured_encoder_mode=cluster_autorun.ENCODER_AUTO,
     active_encoder_mode=cluster_autorun.ENCODER_HARDWARE,
-    core_mode=0,
-    priority=10,
   )
 
   assert "--navi-overlay" not in args
   assert "--navi-publish-cereal" not in args
   assert args[args.index("--output") + 1] == "usb"
   assert args[args.index("--usb-h264-backend") + 1] == "native"
+
+
+def test_cluster_autorun_caps_h264_upload_rate_while_egpu_is_active(monkeypatch):
+  cluster_autorun = _import_cluster_autorun(monkeypatch)
+
+  args = cluster_autorun._cluster_args(
+    hud_mode=0,
+    configured_encoder_mode=cluster_autorun.ENCODER_AUTO,
+    active_encoder_mode=cluster_autorun.ENCODER_HARDWARE,
+    usbgpu_active=True,
+  )
+
+  expected = str(cluster_autorun.USBGPU_DISPLAY_FPS)
+  assert args[args.index("--fps") + 1] == expected
+  assert args[args.index("--usb-display-fps") + 1] == expected
 
 
 def test_cluster_autorun_does_not_fallback_after_runtime_failure(monkeypatch):
@@ -508,6 +720,7 @@ def test_cluster_autorun_does_not_fallback_after_runtime_failure(monkeypatch):
     raise RuntimeError("render loop failed")
 
   cluster_run.main = run_cluster
+  cluster_run.configure_cluster_graphics = lambda: None
   monkeypatch.setattr(carrot_package, "cluster_run", cluster_run, raising=False)
   monkeypatch.setitem(sys.modules, "selfdrive.carrot.cluster_run", cluster_run)
   monkeypatch.setattr(
@@ -520,9 +733,7 @@ def test_cluster_autorun_does_not_fallback_after_runtime_failure(monkeypatch):
     cluster_autorun._run_cluster_once(
       hud_mode=0,
       encoder_mode=cluster_autorun.ENCODER_AUTO,
-      core_mode=0,
-      priority=10,
-    )
+      )
 
   assert len(calls) == 1
 

@@ -1,8 +1,127 @@
 # Carrot Cluster
 
-Standalone raylib cluster UI bundle for openpilot devices. Live and replay views
-show tire pressures beside the ego vehicle's four wheel positions when TPMS data
-is available; pressures below 31 psi are highlighted in red.
+Standalone raylib cluster UI bundle for openpilot devices. The normal and road
+camera HUDs show available tire pressures around a fixed vehicle diagram beside
+the navigation panel; pressures below 31 psi are highlighted in red.
+
+## Code and rendering flow
+
+| Component | Responsibility |
+| --- | --- |
+| `../cluster_run.py`, `main.py` | Launcher, input/output selection, settings polling, render loop and cleanup. Device workers use normal `SCHED_OTHER` scheduling. |
+| `cluster_live.py`, `cluster_route_replay.py` | Convert live cereal messages or recorded events into `ClusterUiState`. Live input reuses the replay state builder; `radarState.leadOne` is labelled `L1`, and `leadTwo` is `L2`. |
+| `cluster_models.py`, `cluster_scene.py` | Immutable state/geometry, existing display merging, lane/path meshes and vehicle boxes. Actual distances remain available separately from the compressed 3D placement. |
+| `cluster_renderer.py` | Shared raylib drawing for the window and USB frame: 3D scene, calibrated road/wide-camera overlays, labels and HUD. |
+| `cluster_navi*.py`, `cluster_live_camera.py` | Navigation state/media and device camera input. |
+| `cluster_usb_pipeline.py`, `cluster_h264_pipeline.py`, `cluster_gles_*.py` | Frame transport, encoder workers and the comma GLES/NV12 output paths. |
+
+### First lead speed and distance
+
+The existing first lead (`L1`, `primary=True`, positive actual longitudinal
+distance) keeps a **24 px distance label and 22 px speed label** in both 3D
+views, including at long range. Road and wide-camera views use a **24 px**
+combined distance/speed label above its frame. These are screen-space font
+sizes, independent of the shrinking vehicle geometry and actual distance.
+The renderer keeps the whole L1 text group inside the viewport without reducing
+its font size. Secondary vehicle text that overlaps this group is omitted for
+that frame; the corresponding vehicle boxes/frames remain visible. This keeps
+distant L2 or adjacent-vehicle text from covering the enlarged L1 metrics.
+
+`primary` alone cannot identify this vehicle: it also marks `L2` and recorded
+cut-ins. `vehicle_has_lead_one_metrics()` therefore checks the exact `L1`
+role. L2, cut-ins, adjacent/rear vehicles and raw radar points retain their
+existing sizes; 3D labels still shrink from 18 to 180 metres for those objects.
+When L1 is absent, no other object inherits its enlarged text. Display merging
+retains the existing role and actual distance; font sizing does not select a
+new control lead or change radar detection.
+
+The existing `ClusterHudRadarInfo` visibility rules, source colors and
+metric/imperial conversions still apply. Missing speed is not fabricated, and
+existing stopped/slow-speed suppression remains in effect. In 3D, important
+lead distance labels retain their existing visibility even with radar info
+off; camera overlays retain their separate existing visibility rules.
+
+### P/R-only selection on `thftgr/carrot-wip-cluster`
+
+Based on `carrot-wip` `612881c4d9`, this branch selectively applies the display
+work from `thftgr/carrot-wip` commit `939464082f`. Only onroad P and R select
+the imported parking/reversing screens. Other gears (including N, L and unknown)
+and offroad retain the selected upstream screen mode. Alerts and the shared
+indicator status remain drawn over both special screens.
+
+The imported clean driving layout, path rails, badges and surrounding-model
+code is retained for future review. `cluster_scene.clean_ui_enabled()` is
+unconditionally false: neither `EV6_HUD_CLEAN` nor an old device flag can enable
+it. P/R selection is independent of that function. Normal driving retains the
+upstream Cybertruck, materials, path and labels, including the enlarged distant
+L1 metrics. Device UI sleep changes were excluded.
+
+P/R model resources are loaded only when a special screen is first prepared,
+use separate handles from the driving model, and are released before the GL
+context closes. CarParams identity selects the P/R image with an EV6 fallback;
+it does not alter the driving scene. Reverse lines remain an illustrative EV6
+wheelbase/steering-ratio reference, not camera video or measured free space.
+The device files `/data/ev6_park_screen_off` and `/data/ev6_reverse_screen_off`
+disable the respective screen. `/data/ev6_weather_off` disables the imported
+parking-weather fetcher; previews disable network fetching.
+
+Linux validation and pre-rendering (from the repository root):
+
+```bash
+PYTHONPATH=. .venv/bin/python -m pytest -c /dev/null -p no:cacheprovider --confcutdir=openpilot/selfdrive/carrot/tests openpilot/selfdrive/carrot/tests/test_cluster_ev6_hud.py openpilot/selfdrive/carrot/tests/test_cluster_scene.py openpilot/selfdrive/carrot/tests/test_cluster_display.py openpilot/selfdrive/carrot/tests/test_cluster_vehicle_shader_gles.py
+PYTHONPATH=. .venv/bin/python openpilot/selfdrive/carrot/cluster/render_gear_screens.py --output build/cluster_gear_screens --baseline-ref 612881c4d9
+```
+
+The preview uses the production raylib path on Linux, writes P/R views in both
+themes, and compares D/N frames before and after P/R against the specified Git
+baseline. It uses synthetic data without vehicle services or weather requests.
+Desktop GL images and GLES shader checks cannot establish comma GPU, USB or
+physical-device performance.
+
+2026-11-05 validation: 173 focused cases passed in the Linux environment,
+including a real surfaceless EGL/GLES shader compile/link check. This total
+counts unique cases across the initial run, the corrected missing-onroad-state
+cases and the normalized battery-value regression; reruns are not added twice.
+The existing `fuelGauge` fraction is converted to percent on P just as in the
+upstream driving gauge. Twelve P/R previews (both themes, alternate model,
+steering/BSD and alert overlay) and two context-reopen captures were rendered.
+Visual review covered P/R in both themes, the alternate car, alerts and D.
+All 12 D/N comparisons, before and after P/R, matched `612881c4d9` with zero
+changed pixels. The 13 Wiki generator tests, two local manual pages and user-docs
+mapping passed. Full builds, the full test suite and physical comma validation
+were intentionally not run. Neither code nor Wiki content was pushed.
+
+### Lead-label tests and synthetic pre-rendering
+
+From this repository checkout's root, using its Linux Python environment:
+
+```bash
+PYTHONPATH=. .venv/bin/python -m pytest -c /dev/null -p no:cacheprovider --confcutdir=openpilot/selfdrive/carrot/tests openpilot/selfdrive/carrot/tests/test_cluster_scene.py openpilot/selfdrive/carrot/tests/test_cluster_display.py openpilot/selfdrive/carrot/tests/test_cluster_performance_safeguards.py
+PYTHONPATH=. .venv/bin/python openpilot/selfdrive/carrot/cluster/render_lead_labels.py --output build/cluster_lead_labels
+```
+
+The rendering command needs an available OpenGL display (a Linux desktop or
+an Xvfb session); it opens a hidden raylib window and uses the production
+`render_to_png_bytes()` path and repository fonts. It writes 36 full-size PNGs,
+8 comparison sheets and `metrics.json` containing the actual text draw sizes
+and bounds. Cases cover 20/80/150/220 m in both 3D views and both camera views,
+dark/light themes, L2 and surrounding vehicles, missing/stopped L1, imperial
+units and swapped panels. Camera frames use a plain synthetic background.
+
+Unit tests exercise 8/18/80/150/220 m, all five radar-info modes, absent speed,
+and the distinction between L1 and other primary vehicles. The test command
+isolates these renderer tests from the repository's device/process fixtures.
+Host tests and PNGs verify label behavior and layout; they do not validate
+comma GPU drivers, real camera alignment, USB output or on-device performance.
+The production change uses the existing Python/raylib APIs and font assets,
+with no Windows-specific dependency or runtime branch.
+
+2026-09-21 host validation: **154 tests passed** under WSL Ubuntu/Linux Python
+3.12. All 36 synthetic frames were rendered through raylib; recorded L1 draws
+kept the specified sizes and stayed within the 1920x480 frame. Visual review
+covered long-range clipping/overlap, both themes and camera projections. An
+existing projection-only unit test now stubs camera-stream selection so it
+does not try to connect to live camera services on Linux.
 
 Run from the openpilot root:
 
@@ -121,8 +240,9 @@ keep the default slice setting for normal tests. The
 hardware V4L2 rate-control default remains `--usb-h264-rate-control vbr-cfr`;
 `cbr-cfr` made frequent small blocks and `--usb-h264-realtime-priority` landed
 between VBR-CFR and CBR-CFR, so keep both off for normal tests. The
-ffmpeg/libx264 path remains available as a known-good comparison path. Build
-the native library before hardware testing:
+ffmpeg/libx264 path remains available as a known-good comparison path. Normal
+TICI (`larch64`) SCons builds include both native bridges. To rebuild only
+those targets before hardware testing:
 
 ```bash
 scons system/loggerd/libcluster_h264_encoder_bridge.so
@@ -182,9 +302,9 @@ hardware path.
 `--usb-h264-orientation landscape` tests direct 1920x462 output, while
 `--usb-h264-align 16` deliberately tests macroblock-aligned output such as
 1920x464. When `--fps` is omitted, non-live H264 USB runs use
-`--usb-h264-fps 30` as the render cap; live H264 runs follow
-`ClusterHudLiveFps`. The TURZX display frame-rate command follows the effective
-H264 FPS unless `--usb-display-fps 0` is passed explicitly. H264 chunks are no-ACK by
+`--usb-h264-fps 30` as the render cap. Device live USB output fixes rendering,
+encoding and the TURZX controller to 10 FPS, or 5 FPS while eGPU is active.
+Diagnostic non-live runs still accept explicit FPS overrides. H264 chunks are no-ACK by
 default like JPEG frame uploads; use
 `--usb-h264-wait-ack` for strict response diagnostics, or
 `--usb-h264-soft-ack` to mimic the vendor video sender's retry/status polling
@@ -216,7 +336,21 @@ available and falls back to the `imageio-ffmpeg` package from requirements:
 python -m pip install -r selfdrive/carrot/cluster/requirements.txt
 python selfdrive/carrot/cluster_replay_usb.py /data/media/0/realdata/0000012e--f190807d64--36 --duration 60
 python selfdrive/carrot/cluster_replay_usb.py /data/media/0/realdata/0000012e--f190807d64--36/rlog.zst --fps 20 --usb-brightness 80
+python selfdrive/carrot/cluster_replay_usb.py /data/media/0/realdata/0000012e--f190807d64--36 --trip-report
 ```
+
+From a Windows checkout whose repository root contains the `openpilot`
+directory, use:
+
+```powershell
+.venv\Scripts\python.exe openpilot\selfdrive\carrot\cluster_replay_usb.py W:\routes\vehicle\segment\rlog.zst --output both
+```
+
+The default `--corner-source live` displays the `liveTracks` actually
+published by the device. Use `--corner-source stable` to reconstruct
+physically continuous corner tracks from raw CAN, or `--corner-source raw` to
+show the untracked CAN slots. Comparing `live` and `stable` is useful when a
+recorded cluster display is missing a corner object.
 
 Use `--route-overlay full` for a larger replay debug panel, or
 `--output usb --route-overlay off` when only the USB panel should be driven.
@@ -260,43 +394,68 @@ Keep `--usb-h264-input-format nv12` for native hardware testing. Direct RGB
 USERPTR diagnostics were removed after measured device tests showed corrupted
 output across direct and hidden 32-bit RGB variants.
 
-Manager autostart omits `--fps` by default so live launches follow
-`ClusterHudLiveFps`. JPEG/PNG runs apply setting changes while running; H264
-runs exit and let `cluster_autorun` relaunch when the setting changes the
-encoder FPS because the V4L2 encoder timing, SPS timing, and automatic bitrate
-are fixed at startup. Set `CLUSTER_AUTORUN_FPS` only for fixed test overrides;
-`0` means uncapped.
+Manager autostart uses 10 FPS, or 5 FPS while eGPU is active. Device live USB
+output ignores legacy FPS settings and environment overrides. The live loop
+checks eGPU activity each second; JPEG/PNG update in place, while H264 restarts
+to keep encoder timing, SPS timing and automatic bitrate consistent.
 `ClusterHudDebug` controls the autorun output gate: `0` starts external HUD
 rendering only while openpilot is onroad, and `1`, `2`, and `3` keep the
 always-on debug behavior after power-up. In live input only, `2` also keeps the
 top UI icons visible when source data is missing, and `3` also shows the navi
-debug UI before navi data has arrived. When output is gated off,
-`cluster_autorun` sends TURZX brightness `0` so a stale HUD frame does not
-remain visible.
+debug UI before navi data has arrived. Normal mode checks the onroad gate every
+100 ms; when output is gated off, `cluster_autorun` sends TURZX brightness `0`
+so a stale HUD frame does not remain visible.
 The autorun watcher normalizes locale before this dim-only USB path too, so
 vendor USB initialization does not fail before the renderer is launched.
-Manager autostart always configures the cluster process through openpilot's
-realtime helper. `ClusterHudCoreMode=0` maps to cores `1,2,3,4`, while mode `1`
-maps to all initially allowed CPU cores. `ClusterHudPriority` always controls
-the FIFO priority with range `1..99`, default `10`; `CLUSTER_REALTIME` is no
-longer read.
-Changing either param makes the running HUD exit so `cluster_autorun` can
-relaunch it with the new affinity/scheduler settings, without a whole system restart.
-Explicit `CLUSTER_REALTIME_CORES` or `CLUSTER_REALTIME_PRIORITY` environment
-values still override the corresponding Params.
+Manager autostart and `cluster_run` use normal `SCHED_OTHER` scheduling, so
+realtime sensor and control work takes precedence. Inherited realtime policy
+is dropped before starting display workers; failure to drop it stops startup.
+Onroad, HUD workers use core4 at nice19. The main UI retains its separate
+device-specific placement (C4 core6; C3/C3X cores0..3,6,7). Offroad,
+all workers return to cores0..3, including always-on debug output. A missing
+or offlining target core falls back to little cores and is retried. Old CPU
+selection, FPS and realtime-priority settings/environment overrides are ignored.
+The supervisor waits for USB/onroad startup on little cores.
 The HUD reads the local Git branch immediately on every platform and refreshes
 the upstream update state asynchronously at most every 60 seconds. The Git
-worker changes itself to `SCHED_OTHER` before `ls-remote`/`fetch`, so TICI does
-not run those commands in the render process's FIFO scheduling class.
+worker also explicitly selects `SCHED_OTHER` before `ls-remote`/`fetch`.
 Native H.264 callback output is queued as complete access units. The bounded
 queue retains the latest codec config, keyframe, and frame without waiting for
 USB; stale access units are dropped and reported instead of failing the run.
 When `--usb-brightness` is omitted, USB launches follow `ClusterHudBrightness`:
 `0` auto follows live `wideRoadCameraState.exposureValPercent` after samples are
 available, falling back to `deviceState.screenBrightnessPercent`; `1` through
-`100` are fixed brightness percentages.
-Brightness commands use no-ACK command `14` during USB initialization and when
-the resolved brightness changes.
+`100` are fixed brightness percentages. `ClusterHudOrientation` supports `0`
+(0 degrees) and `2` (180 degrees); values `1` and `3` are ignored. The existing
+web settings UI stores both Params without a custom slider path. The running
+HUD checks the stored brightness and orientation every 100 ms. Brightness
+applies without restarting. A managed H.264 orientation change exits cleanly
+and autorun relaunches immediately. The new stream uses the captured
+`10, 111, 112, 13, 14, 52, 102, 15, 17` setup sequence, including the selected
+raw orientation in command `13`.
+
+Changed display settings follow the capture-derived command procedure:
+
+- Brightness: command `10` (sync), wait about 20 ms, then command `14` with
+  byte 8 set to `int(percent / 100 * 102)`.
+- Screen rotation: command `10` (sync), wait about 20 ms, then command `13`
+  with byte 8 set to supported raw orientation `0` or `2`.
+
+The sync and setting write are one USB-locked transaction so an image frame
+cannot split the pair. Both runtime writes are nonblocking on TICI; pending
+responses are drained by the next bounded USB operation, so a missing sync ACK
+cannot terminate the HUD. Initial orientation is stored locally before USB
+open and carried by H.264 setup command `13`. H.264 startup waits for each captured
+setup delay, uses captured finalizer command `52` instead of the
+reference-library command `41`, clears the 464x1920 overlay, then applies FPS
+and queries the chunk size. Setup writes remain nonblocking on TICI and drain
+pending responses before subsequent writes; waiting synchronously for every
+ACK prevented the H.264 stream from starting. Shutdown sends command `123`
+followed by two bounded command-`122` status drains before releasing USB. The
+panel does not visibly apply command `13` during an active H.264 stream, so
+managed H.264 uses the automatic restart described above.
+`--usb-h264-orientation` remains a separate diagnostic option controlling
+encoder/render geometry.
 
 The launcher defaults to `--input live`, subscribes to openpilot cereal services,
 and renders live `carState`, `modelV2`, `radarState`, `liveTracks`,
@@ -333,27 +492,56 @@ ratio and is taller than before while the gap bars keep their own size/spacing;
 all four gap bars stay visible, sit close together, and bottom-align to the
 vehicle while inactive bars are gray and active bars use `#bb3d91`. Cruise set
 speed and `km/h` use the same font size and color; paused cruise keeps the set
-speed but draws it gray, and inactive cruise draws gray `--- km/h`. The orange
+speed but draws it gray, and inactive cruise draws gray `--- km/h`. The
 deceleration override keeps the selected `carrotMan.desiredSource` control
-value unchanged but annotates its displayed origin: navigation camera `cam:n`,
-vehicle/HDA camera `cam:v`, vehicle-side route curvature `route:v`, and
-comma-model turn prediction `turn:c`. Navigation TBT turn control displays
-`turn:n`; the label font scales down slightly for longer values such as
-`section:n` instead of dropping the origin suffix. The separate lane-change
-icon is not drawn. The LFA icon uses
+value unchanged. External navigation sources (`cam`, `section`, `bump`,
+`police`, `waze`, `road`, `atc`, `atc2`, and `route`) display their actual reason in orange.
+Vehicle
+CAN navigation sources (`hda`, `hda_bump`, and `school`) display their actual reason in
+lavender. Other sources retain concise labels: navigation TBT is `turn`, the
+lane/curvature candidate is `vturn`, model prediction is `model`, and gas
+override is `gas` in orange. Vehicle navigation availability does
+not force an auxiliary speed while cruise is off. The separate lane-change icon is
+not drawn. A vehicle-CAN source does not count as an external navigation
+session, so it does not replace the default driving-report panel; actual 7713/7714
+guidance still replaces that panel normally. The LFA icon uses
 `selfdrive/assets/icons_mici/carrot_wheel_org.png`, rotates by
 `-carState.steeringAngleDeg`, and recolors its white pixels green when LFA is
 active. When `controlsState.activeLaneLine` is true, the fixed
 `carrot_wheel_lane.png` left/right lane overlay is drawn in the same position
 and color contract as the C4 HUD.
-When `--fps` is omitted, `ClusterHudLiveFps` controls the render limit and is
-polled about once per second while running: `0` uncapped diagnostic mode, `1`
-10 Hz default, `2` 20 Hz, `3` 30 Hz, `4` 40 Hz, `5` 50 Hz, and `6` 60 Hz.
-Direct route/replay CLI runs also apply nonzero values; mode `0` keeps non-live
-H264 runs on the `--usb-h264-fps` safety cap. Explicit `--fps` remains a fixed
-override. For H264 USB output, changing the effective FPS exits the current HUD
-process so autostart can relaunch with a matching encoder FPS when a launcher
-is present.
+When `carState.evModeValid` and `carState.evModeActive` are both true, the HUD
+shows a compact green `EV` indicator between the vehicle speed and cruise-set
+speed in the normal HUD. Full navigation mode intentionally omits it. It is
+also omitted when the decoded EV state is off, or for unsupported vehicles,
+invalid samples, and stale `carState` data.
+Hyundai/Kia CAN-FD hybrids enable this capability only when both `0xFA` and
+`0x230` are present on ECAN with DLC32. The four-bit power-flow mode in `0x230`
+shows `EV` for observed values 1, 2, and 6; all other values remain hidden.
+The normal HUD also shows the current `longitudinalPlan.myDrivingMode` beside
+the model traffic-state icon above vehicle speed: `1` eco in green, `2` safe
+in orange, `3` normal in white, and `4` high speed in red. Unknown modes and
+missing, invalid, or stale longitudinal plans hide the badge. The red and
+green traffic-state icons share the slot immediately to its left and remain
+independent of driving mode. Full navigation mode omits both speed-mode
+indicators.
+The normal and road camera HUDs use the same fixed toy-car TPMS diagram below
+the acceleration, steering, fuel, and DEF gauges. Its transparent PNG is loaded
+into one GPU texture at renderer startup, then each unchanged-size live pressure
+value is drawn inside its corresponding enlarged tire. It remains hidden only
+when all four pressure values are unavailable; individual missing values show
+`--`, and values below 31 psi are red. The surrounding area stays transparent. When
+legacy external navigation has a recent remote sender, or an alive and valid
+Carrot Navi v2 service reports `connected`, the orange `NAVI` status appears one
+character-width left of the Wi-Fi center. It takes priority over vehicle
+navigation availability. Once Hyundai CAN-FD `0x4BE` has been observed during
+the drive, lavender `vNAVI` appears in the same status slot instead. This
+availability status never follows `activeCarrot`, because vehicle-CAN speed
+candidates also change that control state. The center clock, EV indicator, and
+fuel/DEF gauges are unchanged.
+Device live USB output uses the fixed 10/5 FPS policy described above. Desktop
+and non-live diagnostic runs retain explicit `--fps`; without it non-live H264
+uses `--usb-h264-fps`. These diagnostic overrides do not change device live USB output.
 
 `ClusterNaviMapFps` independently controls the Android MAP MAIN request: mode
 `0` is 5 Hz, `1` is the 10 Hz default, `2` is 20 Hz, and `3` is 30 Hz. At
@@ -384,20 +572,86 @@ intermediate copy. They also report the availability of `async_pbo` and
 `auto` falls back to ffmpeg, the run uses the software RGBA pipe.
 Changing this setting while the HUD is running makes the current HUD process
 exit so `cluster_autorun` can relaunch it with the new encoder choice.
-`ClusterHudScreenMode` controls optional debug views: `0` default, `1` shows
-the live debug panel with grouped `LIVE DELAY`, `LIVE TORQUE`, `STEERING`, and
-`LATERAL PLAN` rows, `2` shows the system information panel with memory and CPU
-core usage, `3` shows a large debug graph selected by `ShowPlotMode` with the
-driving scene disabled, and `4`
-shows the same graph in the right-side panel while keeping the driving scene.
-`5` shows the external navigation receiver debug panel while keeping the
-driving scene.
+`ClusterHudScreenMode` controls the right-side content. `-1` uses the entire
+display for either 3D camera view, suppresses information panels, and balances
+the clock, side gauges, TPMS, traffic image, turn signals, and status footer
+across the full width. In road-camera view it behaves exactly like mode `0`.
+Mode `0` is the default mode that switches between navigation and the driving
+report. While onroad, shifting into park (`P`) temporarily gives the completed
+driving report priority over active navigation; leaving park restores navigation
+immediately. Explicit modes such as report mode `5` and navigation mode `6`
+remain fixed. Mode `1` fills the 792-pixel information region with 2-by-2
+`LIVE DELAY`, `LIVE TORQUE`, `STEERING`, and `LATERAL PLAN` cards. In 3D
+views it uses mode `0`'s 1124-pixel driving region and keeps the side gauges
+and TPMS inside that region. Mode `2` keeps a fixed two-card system
+dashboard regardless of connected, live, disconnected, or debug navigation
+state. The detail card shows network, display/frame rate, camera, memory-capacity,
+and per-core CPU state. The system-health card reuses commit `78aee2b3e`'s 2-by-2
+CPU/temperature/memory/disk gauges and pitch/yaw target; Navi state never replaces
+it with another information panel. In either 3D camera view, mode `2` uses the
+same 1124-pixel driving region and 792-pixel information region as mode `0`.
+Mode `3` shows a large debug graph selected by `ShowPlotMode` with the driving scene
+disabled, and `4` shows the same graph in the information panel while keeping
+the driving scene. Mode `4` also uses mode `0`'s 1124-pixel 3D driving region,
+expands the graph across the opposite 792-pixel information region, and keeps
+the acceleration, steering, fuel, and DEF gauges plus TPMS inside the driving
+region's right edge. Swapping the panel layout exchanges both regions as units.
+`5` shows the driving report in the information panel while keeping the driving scene. The
+report uses a large trip/event summary card and a separate system-load card
+with four 2-by-2 circular gauges. Its panel/card fills, outlines, primary and
+secondary text, unavailable values, gauges, and pitch/yaw target follow the
+active Auto, Dark, or Light `ClusterHudTheme` palette. A lower target plots
+stored calibration pitch vertically and yaw horizontally around the calibrated
+center while retaining the numeric angles. In managed live input, trip statistics remain stopped until
+`deviceState.started` is true, reset and start on that transition, freeze
+immediately when it becomes false, and reset again at the next onroad start.
+Replay and direct parser inputs retain their existing accumulation behavior.
+The same mode can be validated with
+`cluster_replay_usb.py ROUTE --trip-report`.
+`ClusterHudPanelLayout=0` keeps the driving view on the left and the current
+information panel on the right. Value `1` swaps the two regions without
+restarting the HUD. The information region includes screen-mode debug panels,
+the driving report, route diagnostics, and live navigation, including panels
+made visible by `ClusterHudDebug`. Full-screen graph and navigation modes are
+not rearranged. Route replay can validate the swapped layout with
+`cluster_replay_usb.py ROUTE --trip-report --panel-layout driving-right`.
+The renderer polls `LanguageSetting` and `IsMetric` about once per second.
+Korean (`ko`) and English (`en`) localize driving-report, driving-mode, and
+navigation status labels; unsupported language values fall back to English.
+Metric mode renders speed/distance as `km/h`, `m`, and `km`, while imperial
+mode converts the same internal kph/metre state to `mph`, `ft`, and `mi`.
+Vehicle speed, cruise/override/limit values, navigation, radar labels, and the
+trip report all use the selected units; acceleration and temperature remain
+`m/s²` and `°C`. Route replay defaults to Korean/metric and can validate the
+other presentation with
+`cluster_replay_usb.py ROUTE --trip-report --language en --imperial`.
+In default screen mode (`0`), the trip report is shown while no live navigation
+is being received and the navigation panel returns automatically when reception
+starts. System-debug mode (`2`) always keeps its detail and system-health cards.
+It does not switch to live navigation, Navi debug, `NAVI DISCONNECTED`, the route
+overlay, or the driving report when navigation state changes. In 3D views,
+modes `1`, `2`, and `4` reserve the same normal driving region as mode `0`; their
+right-side gauges and TPMS remain within that region rather than floating into
+the information panel.
+Fullscreen-3D mode (`-1`) never reserves a navigation/report panel in either 3D
+camera view, even when Navi data is available. Switching to road-camera view
+re-enables the complete mode-0 panel selection and panel-layout behavior.
+Left-edge HUD items keep their normal margins, right-edge gauges and TPMS keep
+their small-3D-view right margins at the physical display edge, and the clock,
+world, and turn signals use the full-display center axis.
+Mode `5` keeps the branch, network address, and
+frame-rate status in the lower-left camera area while omitting the lower-right
+core-usage text that would overlap the report. In road-camera view, ungrouped radar detections are projected
+as small transparent rounded source-colored markers, while detected vehicles
+are enclosed by larger transparent rounded frames using their existing
+detection colors. Vehicle frames use a single low-segment outline, ignore noisy
+radar-derived yaw when calculating their screen width, and are discarded before
+drawing when an incomplete or edge-clipped projection would create a stretched
+frame.
 Mode `3` also hides the speed, accel, clock, turn-signal, and git HUD so the
 large graph uses the available center/right height with only a small margin.
 Mode `4` keeps the driving HUD and uses the maximum right-side panel height with
-the same margin. Mode `5` draws the received navigation route through the
-normal planned-path renderer when route coordinates and current ego GPS are
-available. Modes `1`, `2`, `3`, `4`, and `5` suppress the route overlay so the
+the same margin. Modes `1`, `2`, `3`, `4`, and `5` suppress the route overlay so the
 selected debug view remains visible.
 `ClusterHudRadarInfo` controls world radar/vehicle speed and distance labels:
 `0` off, `1` speed for vehicle boxes only, `2` speed and distance for vehicle
@@ -424,7 +678,12 @@ vehicle length behind the raw `0m` reference so its front bumper aligns to that
 reference. The temporary radar-zero, lane-start, and ego-zero debug marker bars
 are no longer rendered.
 `ClusterHudCameraViewMode=0` keeps this current camera. Mode `1` uses a
-pulled-back ego-bottom camera view for cars without rear radar.
+pulled-back ego-bottom camera view for cars without rear radar. Mode `2` uses
+the normal road camera, mode `3` uses the wide road camera, and mode `4`
+automatically enters wide below `36 km/h` and returns to the normal camera at
+`54 km/h`. The hysteresis band retains the active stream. Wide-camera zoom
+increases smoothly with speed, and the camera image plus projected lane/radar
+overlay share the wide-camera calibration transform.
 The console refresh line prints `cam=<mode>` so live param changes can be
 confirmed while the HUD is running.
 When both raw camera-bus ADRV `0x1EA` and CCNC `0x162` corner messages are

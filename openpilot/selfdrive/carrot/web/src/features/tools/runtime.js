@@ -1,6 +1,13 @@
+import { localVoice } from './local_voice.js';
 "use strict";
 
 import { handleWebAutoUpdateStatus, openWebSettingsDialog } from "./web_settings/controller.js";
+import { openAssistantDialog } from "./assistant.js";
+import {
+  bindToolsDeviceInfoCopy,
+  buildToolsDeviceInfoDialog,
+  legacyToolsDeviceInfo,
+} from "./device_info.js";
 
 // Tools page — meta info, output console, action runners, initToolsPage which
 // binds all the tool buttons. (Branch picker modal + branch utilities live in
@@ -57,6 +64,7 @@ let toolsNotificationJobs = [];
 let toolsNotificationRefreshPromise = null;
 let toolsLogAttentionTimer = null;
 let toolsMetaTickerRaf = 0;
+let toolsUpdateAgoTimer = null;
 
 function normalizeToolsOutText(s) {
   return String(s ?? "").replace(/\s+$/, "");
@@ -287,15 +295,19 @@ function renderGitPullStatus(status = {}) {
 
   const behind = Math.max(0, Number(status.behind || 0));
   const state = String(status.state || "");
-  const hasError = Boolean(state && state !== "ok");
-  const hasUpdates = behind > 0;
-  const label = hasUpdates ? (behind > 99 ? "99+" : String(behind)) : (hasError ? "X" : "✓");
+  const autoUpdate = status.auto_update || {};
+  const autoUpdateStatus = String(autoUpdate.status || "");
+  const hasAutoUpdateError = ["error", "reboot_blocked"].includes(autoUpdateStatus);
+  const waiting = (state === "busy" || autoUpdateStatus === "waiting") && !hasAutoUpdateError;
+  const hasError = Boolean(state && !["ok", "busy"].includes(state)) || hasAutoUpdateError;
+  const hasUpdates = behind > 0 && !hasError && !waiting;
+  const label = waiting ? "…" : (hasUpdates ? (behind > 99 ? "99+" : String(behind)) : (hasError ? "X" : "✓"));
   button.classList.toggle("has-updates", hasUpdates);
-  button.classList.toggle("is-current", !hasUpdates && !hasError);
+  button.classList.toggle("is-current", !hasUpdates && !hasError && !waiting);
   button.classList.toggle("has-git-error", !hasUpdates && hasError);
   badge.hidden = false;
   badge.textContent = label;
-  badge.dataset.state = hasUpdates ? "updates" : (hasError ? "error" : "current");
+  badge.dataset.state = waiting ? "waiting" : (hasUpdates ? "updates" : (hasError ? "error" : "current"));
 
   if (navButton) {
     navButton.classList.toggle("has-git-updates", hasUpdates);
@@ -303,12 +315,14 @@ function renderGitPullStatus(status = {}) {
     else navButton.removeAttribute("data-git-behind");
   }
 
-  if (hasUpdates) {
+  if (waiting) {
+    button.title = getUIText("web_auto_update_waiting", "Waiting for startup or another update to finish.");
+  } else if (hasUpdates) {
     const upstream = String(status.upstream || "").trim();
     const suffix = upstream ? ` (${upstream})` : "";
     button.title = `${behind} commits available${suffix}`;
   } else if (hasError) {
-    button.title = status.error || status.fetch_error || "git status unavailable";
+    button.title = autoUpdate.error || autoUpdate.error_code || status.error || status.fetch_error || "git status unavailable";
   } else {
     button.title = "Up to date";
   }
@@ -366,7 +380,6 @@ function getToolCommandPreview(action, payload = {}) {
     case "git_remote_add": return `git remote add/set-url ${payload.name || ""}`.trim();
     case "send_tmux_log": return "capture tmux";
     case "server_tmux_log": return "send tmux";
-    case "install_required": return "install flask";
     case "delete_all_videos": return "delete all videos";
     case "delete_all_logs": return "delete all logs";
     case "rebuild_all": return "rebuild all";
@@ -423,6 +436,53 @@ async function openToolsLanguageDialog() {
   }
 }
 
+function parseToolsMetaTimestamp(value) {
+  const raw = String(value || "").replace(/['"]/g, "").trim();
+  if (!raw) return NaN;
+
+  if (/^\d+$/.test(raw)) {
+    const n = Number(raw);
+    return raw.length >= 13 ? n : n * 1000;
+  }
+  const parts = raw.split(" ");
+  if (parts.length > 1 && /^\d{10,}$/.test(parts[0])) {
+    const n = Number(parts[0]);
+    if (Number.isFinite(n)) return n * 1000;
+  }
+  const ts = Date.parse(raw);
+  return Number.isFinite(ts) ? ts : NaN;
+}
+
+// Relative "last git pull" label for the tools header. The absolute timestamp
+// stays available through formatToolsMetaDateTime (tooltip / device info).
+function formatToolsMetaAgo(value) {
+  const ts = parseToolsMetaTimestamp(value);
+  if (!Number.isFinite(ts)) return "";
+  const secs = Math.max(0, Math.floor((Date.now() - ts) / 1000));
+  const d = Math.floor(secs / 86400);
+  const h = Math.floor((secs % 86400) / 3600);
+  const m = Math.floor((secs % 3600) / 60);
+  const s = secs % 60;
+  if (d > 0) return getUIText("update_ago_days", "{d}d {h}h ago", { d, h });
+  if (h > 0) return getUIText("update_ago_hours", "{h}h {m}m ago", { h, m });
+  if (m > 0) return getUIText("update_ago_minutes", "{m}m {s}s ago", { m, s });
+  if (s > 0) return getUIText("update_ago_seconds", "{s}s ago", { s });
+  return getUIText("update_ago_now", "just now");
+}
+
+function syncToolsUpdateAgo() {
+  const el = document.getElementById("toolsUpdateAgo");
+  if (!el) return;
+  const ago = formatToolsMetaAgo(toolsMetaLastValues?.GitPullTime);
+  el.textContent = ago ? `${getUIText("update_ago_label", "Updated")} ${ago}` : "";
+  el.hidden = !ago;
+}
+
+function ensureToolsUpdateAgoTicker() {
+  if (toolsUpdateAgoTimer) return;
+  toolsUpdateAgoTimer = window.setInterval(syncToolsUpdateAgo, 10000);
+}
+
 function renderToolsMeta() {
   const meta = document.getElementById("toolsMeta");
   if (!meta) return;
@@ -454,7 +514,25 @@ function renderToolsMeta() {
     const page = document.getElementById("pageTools");
     setToolsLogExpanded(!page?.classList.contains("tools-log-expanded"));
   });
+  // The last-update time keeps the left slot (the log-title spot) so it is
+  // always visible, even when the status text next to it has to truncate.
+  const agoEl = document.createElement("span");
+  agoEl.id = "toolsUpdateAgo";
+  agoEl.className = "tools-meta__update";
+  agoEl.title = formatToolsMetaDateTime(toolsMetaLastValues?.GitPullTime) || "";
+  meta.appendChild(agoEl);
+
   meta.appendChild(statusEl);
+  syncToolsUpdateAgo();
+  if (!meta.dataset.metaTapBound) {
+    meta.dataset.metaTapBound = "1";
+    meta.addEventListener("click", (event) => {
+      if (event.target !== meta) return;
+      const page = document.getElementById("pageTools");
+      setToolsLogExpanded(!page?.classList.contains("tools-log-expanded"));
+    });
+  }
+  ensureToolsUpdateAgoTicker();
   requestToolsMetaTickerSync();
 }
 
@@ -608,6 +686,7 @@ function rerenderPageLangUi() {
   syncToolsMetaStatusLocale();
   renderToolsMeta();
   renderToolsShortcuts();
+  globalThis.CarrotEgpuModel?.render?.();
   refreshToolsMetaInfo().catch(() => {});
   if (CURRENT_PAGE === "logs") {
     globalThis.CarrotLogsRuntime?.dashcam.render?.({ animate: false });
@@ -1039,6 +1118,8 @@ function initToolsPage() {
   refreshGitPullStatus({ force: true }).catch(() => {});
   initToolsGroups();
   initToolsLogPanel();
+  globalThis.CarrotEgpuModel?.init?.();
+  globalThis.CarrotBluetooth?.init?.();
 
   bindOnce("btnToolsCarSelect", () => {
     if (typeof window.openCarPickerFlow === "function") window.openCarPickerFlow();
@@ -1052,32 +1133,34 @@ function initToolsPage() {
   bindOnce("btnToolsWebSettings", () => {
     if (typeof openWebSettingsDialog === "function") openWebSettingsDialog();
   });
+  bindOnce("btnToolsAssistant", openAssistantDialog);
 
   bindOnce("btnDeviceInfo", async () => {
-    let title = getUIText("carrot_info", "Carrot Info");
-    
+    let values = toolsMetaLastValues || {};
     try {
       if (!toolsMetaLastValues && !toolsMetaLoadPromise) {
         await refreshToolsMetaInfo({ ttlMs: 3600000 });
       }
-      const values = toolsMetaLoadPromise ? await toolsMetaLoadPromise : toolsMetaLastValues;
-      if (values) {
-        const deviceType = String(values.DeviceType || "").trim();
-        if (deviceType) {
-          const deviceFriendly = { tici: "c3", tizi: "c3x", mici: "c4" };
-          const friendly = deviceFriendly[deviceType] || deviceType;
-          const label = friendly !== deviceType ? `${friendly}/${deviceType}` : deviceType;
-          title += `(${label})`;
-        }
-      }
+      values = toolsMetaLoadPromise ? await toolsMetaLoadPromise : toolsMetaLastValues || {};
     } catch (e) {}
-
-    appAlert(toolsMetaInfoDialogText || toolsMetaInfoText, {
-      title,
+    const legacy = legacyToolsDeviceInfo(values);
+    let info = legacy;
+    try {
+      const payload = await getJson("/api/tools/device_info");
+      if (payload?.ok && payload.info) info = payload.info;
+    } catch (e) {}
+    const dialog = buildToolsDeviceInfoDialog(info);
+    appAlert("", {
+      title: dialog.title,
       html: true,
-      messageHtml: toolsMetaInfoDialogText,
-      copyText: buildToolsMetaPlainText(toolsMetaLastValues || {}),
+      messageHtml: dialog.html,
+      copyText: dialog.supportCopyText,
+      copyLabel: getUIText("copy", "Copy"),
+      hideTitle: true,
+      dialogLabel: dialog.title,
+      variant: "tools-device-info",
     });
+    bindToolsDeviceInfoCopy(document, dialog.imeiCopyText);
   });
 
   bindOnce("btnGitPull", async () => {
@@ -1286,30 +1369,6 @@ function initToolsPage() {
       }
     } catch (e) {
       showError("server_tmux_log", e);
-    }
-  });
-
-  bindOnce("btnInstallRequired", async () => {
-    try {
-      const j = await runTool("install_required");
-
-      let summary = "";
-      if (j.results && Array.isArray(j.results)) {
-        const lines = j.results.map(r => `${r.package}: ${r.status}`);
-        summary = lines.join("\n");
-      }
-      if (summary.trim()) toolsLogNotice(summary, { label: "install_required", meta: false });
-
-      if (j.need_reboot) {
-        const yes = await appConfirm(UI_STRINGS[LANG].confirm_reboot_after_install, {
-          title: UI_STRINGS[LANG].reboot || "Reboot",
-        });
-        if (yes) {
-          await runTool("reboot");
-        }
-      }
-    } catch (e) {
-      showError("install_required", e);
     }
   });
 
@@ -1525,6 +1584,7 @@ const CarrotToolsRuntime = Object.freeze({
 });
 
 Object.assign(globalThis, {
+  CarrotLocalVoice: localVoice,
   CarrotToolsRuntime,
   initToolsPage,
   refreshGitPullStatus,
@@ -1549,4 +1609,3 @@ export {
   getToolCommandPreview,
   renderToolsMeta,
 };
-

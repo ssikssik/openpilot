@@ -10,20 +10,22 @@ let carScreenTransitionToken = 0;
 
 
 function disableViewportZoomGestures() {
-  const preventGesture = (e) => e.preventDefault();
+  const preventGesture = (e) => {
+    if (e.cancelable) e.preventDefault();
+  };
 
   ["gesturestart", "gesturechange", "gestureend"].forEach((type) => {
     document.addEventListener(type, preventGesture, { passive: false });
   });
 
   document.addEventListener("touchmove", (e) => {
-    if (e.touches && e.touches.length > 1) e.preventDefault();
+    if (e.cancelable && e.touches && e.touches.length > 1) e.preventDefault();
   }, { passive: false });
 
   let lastTouchEnd = 0;
   document.addEventListener("touchend", (e) => {
     const now = Date.now();
-    if (now - lastTouchEnd <= 300) e.preventDefault();
+    if (e.cancelable && now - lastTouchEnd <= 300) e.preventDefault();
     lastTouchEnd = now;
   }, { passive: false });
 }
@@ -678,6 +680,7 @@ function runSettingScreenSlide(showEl, hideEl, direction, token) {
 }
 
 function showSettingScreen(which, pushHistory = false) {
+  if (typeof mountSettingInlineSearch === "function") mountSettingInlineSearch(which);
   const isGroups = (which === "groups");
   const showEl = isGroups ? screenGroups : screenItems;
   const hideEl = isGroups ? screenItems : screenGroups;
@@ -748,9 +751,41 @@ function showSettingScreen(which, pushHistory = false) {
   }
 }
 
+async function goToSettingParent() {
+  if (
+    CURRENT_SETTING_DETAIL
+    && typeof SETTING_INLINE_SEARCH_GROUP !== "undefined"
+    && CURRENT_GROUP === SETTING_INLINE_SEARCH_GROUP
+    && typeof showSettingInlineSearchResultsInGroups === "function"
+    && typeof isCompactLandscapeMode === "function"
+    && !isCompactLandscapeMode()
+  ) {
+    // Single-column search: the results sit on the group screen below this
+    // detail, so return to them instead of re-rendering the items list.
+    await showSettingInlineSearchResultsInGroups();
+    return;
+  }
+  // The header is an Up control: history may point at another app page after
+  // restoring a group or switching between the narrow and split layouts.
+  if (CURRENT_SETTING_DETAIL && CURRENT_GROUP) {
+    await transitionSettingItemsContent(
+      () => activateSettingGroup(CURRENT_GROUP, false, {
+        scrollMode: "restore", animateGroups: false, animateItems: false,
+      }),
+      "backward",
+    );
+    return;
+  }
+  resetSettingPageToRoot();
+}
+
 function resetSettingPageToRoot() {
   if (typeof closeSettingSearchPanel === "function") {
     closeSettingSearchPanel({ clear: false, syncHistory: false });
+  }
+
+  if (typeof exitSettingInlineSearchSurface === "function") {
+    exitSettingInlineSearchSurface();
   }
 
   if (shouldUseSettingSplitLayout("setting")) {
@@ -876,7 +911,9 @@ function goBackUnlessSettingSplit() {
 
 if (btnBackGroups) btnBackGroups.onclick = goBackUnlessSettingSplit;
 settingTitle.onclick = goBackUnlessSettingSplit;
-if (itemsTitle) itemsTitle.onclick = goBackUnlessSettingSplit;
+// In split layout the settings root (group rail) is already visible. Never
+// leave settings just because the previous browser entry belongs to a page.
+if (itemsTitle) itemsTitle.onclick = goToSettingParent;
 
 btnBackBranch.onclick = () => history.back();
 branchTitle.onclick = () => history.back();

@@ -58,6 +58,7 @@ class RouteOverlay:
     video_height: int = 0
     video_frame_id: str | None = None
     video_status: str | None = None
+    camera_stream: str = "road"
     panel_visible: bool = True
     cutin_status: str | None = None
     data_lines: tuple[str, ...] = ()
@@ -81,6 +82,21 @@ class DebugPlotSnapshot:
     mode: int
     title: str
     values: tuple[float, float, float]
+
+
+@dataclass(frozen=True, slots=True)
+class TripReportState:
+    duration_s: float = 0.0
+    moving_time_s: float = 0.0
+    distance_m: float = 0.0
+    average_speed_kph: float = 0.0
+    max_speed_kph: float = 0.0
+    max_accel_mps2: float = 0.0
+    max_decel_mps2: float = 0.0
+    auto_ratio_percent: float = 0.0
+    hard_accel_count: int = 0
+    hard_brake_count: int = 0
+    hard_corner_count: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -338,6 +354,15 @@ class TpmsInfo:
 
 
 @dataclass(frozen=True, slots=True)
+class ClusterAlert:
+    text1: str
+    text2: str = ""
+    size: int = 0
+    status: int = 0
+    alert_type: str = ""
+
+
+@dataclass(frozen=True, slots=True)
 class ClusterUiState:
     speed_kph: float
     accel_mps2: float
@@ -368,6 +393,7 @@ class ClusterUiState:
     surround_view_active: bool
     lanes: tuple[LaneMarking, ...]
     onroad: bool = False
+    car_fingerprint: str = ""
     active_lane_line: bool | None = None
     camera_view_mode: int = 0
     extra_left_lane_visible: bool = False
@@ -391,6 +417,7 @@ class ClusterUiState:
     route_overlay: RouteOverlay | None = None
     live_debug: LiveDebugInfo | None = None
     debug_plot: DebugPlotSnapshot | None = None
+    trip_report: TripReportState | None = None
     navi_debug: NaviDebugInfo | None = None
     navi_live: NaviLiveState | None = None
     navi_dashboard: NaviDashboardState | None = None
@@ -433,6 +460,7 @@ class ClusterUiState:
     camera_device_type: str | None = None
     camera_sensor: str | None = None
     camera_calibration_euler: tuple[float, float, float] | None = None
+    wide_camera_from_device_euler: tuple[float, float, float] | None = None
     road_transform_trans: tuple[float, float, float] | None = None
     road_transform_std: tuple[float, float, float] | None = None
     camera_odometry_valid: bool | None = None
@@ -456,23 +484,37 @@ class ClusterUiState:
     lateral_plan_curvature_rates: tuple[float, ...] = ()
     display_speed_kph: float | None = None
     traffic_state: int = 0
+    driving_mode: int | None = None
     git_status: GitBranchStatus | None = None
     actual_fps: float | None = None
     cluster_core_usage_text: str | None = None
+    cpu_usage_percent: float | None = None
+    cpu_temp_c: float | None = None
+    memory_used_percent: float | None = None
+    disk_used_percent: float | None = None
     network_address: str | None = None
     network_connected: bool = False
+    egpu_active: bool = False
+    external_compute_label: str = ''
     external_nav_active: bool = False
+    vehicle_navi_available: bool = False
     steering_output: float | None = None
     steering_output_normalized: float | None = None
     steering_output_kind: Literal["angle", "torque"] | None = None
     fuel_gauge: float | None = None
     energy_gauge_label: Literal["fuel", "battery"] = "fuel"
     urea_gauge: float | None = None
+    ev_mode_valid: bool = False
+    ev_mode_active: bool = False
     cruise_override_kph: float | None = None
     cruise_override_label: str | None = None
     cruise_override_color_mode: int = 0
+    vehicle_navi_curve_speed_kph: float | None = None
+    vehicle_navi_curve_is_ramp: bool = False
+    vehicle_navi_junction_badge: str = ""
     recorded_cutin_active: bool = False
     recorded_cutin_sound: bool = False
+    alert: ClusterAlert | None = None
 
 
 @dataclass(frozen=True, slots=True)

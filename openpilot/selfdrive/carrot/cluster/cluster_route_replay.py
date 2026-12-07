@@ -23,6 +23,7 @@ from typing import Any
 from cluster_config import (
     BLUE,
     BLUE_SOFT,
+    CLUSTER_CAMERA_VIEW_MODE_ROAD_CAMERA,
     DEFAULT_LANE_WIDTH_M,
     MAX_ACCEL_MPS2,
     MAX_SPEED_KPH,
@@ -32,8 +33,10 @@ from cluster_config import (
     ROAD_CURVE_M_PER_M2,
     WHITE,
     YELLOW,
+    cluster_camera_view_prefers_wide,
 )
 from cluster_models import (
+    ClusterAlert,
     ClusterUiState,
     CruiseDisplayState,
     DetectedVehicle,
@@ -44,8 +47,10 @@ from cluster_models import (
     RADAR_MOVING_VEHICLE_MIN_SPEED_KPH,
     RouteOverlay,
     TpmsInfo,
+    TripReportState,
     radar_position_is_zero,
 )
+from cluster_trip_report import TripReportTracker
 from cluster_utils import clamp, smoothstep
 from openpilot.selfdrive.controls.lib.cutin_helpers import (
     associate_cutin_tracks,
@@ -80,11 +85,14 @@ DBC_SIGNAL_RE = re.compile(
     r'^\s*SG_ (\w+) : (\d+)\|(\d+)@([01])([+-]) \(([0-9.+\-eE]+),([0-9.+\-eE]+)\)'
 )
 ROUTE_SCHEMA_CACHE_NAME = "carrotpilot_cluster_capnp_v1"
+ROUTE_SCHEMA_CACHE_ENV = "CARROT_ROUTE_SCHEMA_CACHE_DIR"
 LOG_FILENAMES = {
     "qlog": "qlog.zst",
     "rlog": "rlog.zst",
 }
 NUMBERED_FOLDER_RE = re.compile(r"^(.*?)(\d+)$")
+ROUTE_ROAD_VIDEO_FILENAMES = ("qcamera.ts", "fcamera.hevc", "fcamera.ts")
+ROUTE_WIDE_VIDEO_FILENAMES = ("ecamera.hevc", "ecamera.ts")
 
 
 @dataclass(frozen=True)
@@ -109,6 +117,8 @@ CORNER_OBJECT_TRACK_ID_OFFSET = 200
 CORNER_OBJECT_TRACK_COUNT = 20
 CORNER_OBJECT_180_TRACK_ID_OFFSET = 240
 CORNER_OBJECT_180_TRACK_COUNT = 10
+CORNER_OBJECT_430_TRACK_ID_OFFSET = 300
+CORNER_OBJECT_430_TRACK_COUNT = 112
 CORNER_OBJECT_SOURCE = "cornerRadar"
 RAW_CORNER_RADAR_BUS = 1
 RAW_CORNER_235_START_ADDR = 0x235
@@ -200,8 +210,6 @@ REPLAY_CUTIN_YAW_GAIN = 0.6
 NAV_SPEED_LIMIT_HOLD_SECONDS = 10.0
 ROAD_EDGE_VEHICLE_OUTSIDE_MARGIN_M = 0.25
 NEAR_ROAD_EDGE_VEHICLE_BLOCK_DISTANCE_M = 10.0
-BSD_SUMMARY_LONGITUDINAL_M = -1.6
-BSD_SUMMARY_LATERAL_M = 2.9
 LANE_CHANGE_REINDEX_PEAK_THRESHOLD = 0.22
 LANE_CHANGE_REINDEX_RESET_THRESHOLD = -0.08
 CONTINUOUS_LANE_CHANGE_REBASE_PROGRESS = 0.12
@@ -250,6 +258,12 @@ class StableCornerTrack:
     quality: int
     age: int
     hits: int = 1
+    lead_filter_t: float | None = None
+    lead_filter_count: int = 0
+    v_lead_filtered: float = 0.0
+    v_lead_filtered_last: float = 0.0
+    a_lead_filtered: float = 0.0
+    j_lead_filtered: float = 0.0
 
 
 @dataclass(frozen=True, slots=True)
@@ -263,6 +277,8 @@ class ReconstructedLiveTrack:
     vLead: float
     measured: bool
     radarSource: str
+    aLead: float = 0.0
+    jLead: float = 0.0
 
 
 class StableCornerObjectTracker:
@@ -310,13 +326,19 @@ class StableCornerObjectTracker:
         match.age = obj.age
         match.hits += 1
 
-    def _visible_tracks_at(self, t: float) -> tuple[tuple[StableCornerTrack, float, float], ...]:
+    def _visible_tracks_at(
+        self,
+        t: float,
+        max_measurement_age_s: float | None = None,
+    ) -> tuple[tuple[StableCornerTrack, float, float], ...]:
         self._expire(t)
         visible_tracks: list[tuple[StableCornerTrack, float, float]] = []
         for track in self.tracks.values():
             if track.hits < RAW_CORNER_TRACK_DISPLAY_MIN_HITS:
                 continue
             dt = max(0.0, t - track.last_t)
+            if max_measurement_age_s is not None and dt > max_measurement_age_s:
+                continue
             x = track.x + track.vx * dt
             y = track.y + track.vy * dt
             if abs(y) > RAW_CORNER_TRACK_DISPLAY_OUTER_ABS_Y_M and track.hits < RAW_CORNER_TRACK_DISPLAY_OUTER_MIN_HITS:
@@ -328,21 +350,65 @@ class StableCornerObjectTracker:
             visible_tracks.append((track, x, y))
         return tuple(visible_tracks)
 
-    def live_tracks_at(self, t: float, v_ego: float) -> tuple[ReconstructedLiveTrack, ...]:
-        return tuple(
-            ReconstructedLiveTrack(
+    def live_tracks_at(
+        self,
+        t: float,
+        v_ego: float,
+        max_measurement_age_s: float | None = None,
+    ) -> tuple[ReconstructedLiveTrack, ...]:
+        live_tracks: list[ReconstructedLiveTrack] = []
+        for track, x, y in self._visible_tracks_at(t, max_measurement_age_s):
+            v_lead = v_ego + track.vx
+            a_lead, j_lead = self._update_lead_dynamics(track, t, v_lead)
+            live_tracks.append(ReconstructedLiveTrack(
                 trackId=STABLE_CORNER_TRACK_ID_START + track.track_id,
                 dRel=x,
                 yRel=y,
                 vRel=track.vx,
                 aRel=track.ax,
                 yvRel=track.vy,
-                vLead=v_ego + track.vx,
+                vLead=v_lead,
                 measured=True,
                 radarSource="corner235" if track.group == "235" else "corner180",
-            )
-            for track, x, y in self._visible_tracks_at(t)
-        )
+                aLead=a_lead,
+                jLead=j_lead,
+            ))
+        return tuple(live_tracks)
+
+    @staticmethod
+    def _update_lead_dynamics(track: StableCornerTrack, t: float, v_lead: float) -> tuple[float, float]:
+        # Mirrors the RadarInterface MyTrack filter for raw-CAN replay. The
+        # six-sample warm-up keeps reconstructed corner points aligned with
+        # the values emitted by a running device.
+        if track.lead_filter_t is None or t <= track.lead_filter_t or t - track.lead_filter_t > 0.25:
+            track.lead_filter_t = t
+            track.lead_filter_count = 1
+            track.v_lead_filtered = v_lead
+            track.v_lead_filtered_last = v_lead
+            track.a_lead_filtered = 0.0
+            track.j_lead_filtered = 0.0
+            return 0.0, 0.0
+
+        dt = max(0.01, min(0.10, t - track.lead_filter_t))
+        track.lead_filter_t = t
+        v_alpha = dt / (0.1 + dt)
+        a_alpha = dt / (0.15 + dt)
+        j_alpha = dt / (0.4 + dt)
+        track.v_lead_filtered += v_alpha * (v_lead - track.v_lead_filtered)
+        pseudo_stop = abs(track.v_lead_filtered) < 0.3 and abs(v_lead - track.v_lead_filtered) < 0.05
+        a_raw = (track.v_lead_filtered - track.v_lead_filtered_last) / dt
+        track.v_lead_filtered_last = track.v_lead_filtered
+        if abs(a_raw - track.a_lead_filtered) > 3.0:
+            track.lead_filter_count = 0
+        a_input = 0.0 if pseudo_stop else clamp(a_raw, -10.0, 5.0)
+        previous_a_lead = track.a_lead_filtered
+        track.a_lead_filtered += a_alpha * (a_input - track.a_lead_filtered)
+        j_input = (track.a_lead_filtered - previous_a_lead) / dt if track.lead_filter_count > 2 else 0.0
+        track.j_lead_filtered += j_alpha * (j_input - track.j_lead_filtered)
+        track.lead_filter_count += 1
+        if track.lead_filter_count < 6:
+            return 0.0, 0.0
+        return track.a_lead_filtered, track.j_lead_filtered
 
     def points_at(self, t: float, ego_speed_kph: float) -> tuple[RadarPoint, ...]:
         visible_tracks = self._visible_tracks_at(t)
@@ -464,8 +530,11 @@ class RouteReplayFrame:
     radar_points: tuple[RadarPoint, ...] = ()
     corner_radar_supported: bool = False
     tpms: TpmsInfo = TpmsInfo()
+    ev_mode_valid: bool = False
+    ev_mode_active: bool = False
     display_speed_kph: float | None = None
     traffic_state: int = 0
+    driving_mode: int | None = None
     planned_speed_kph: float | None = None
     planned_accel_mps2: float | None = None
     planned_curvature_m_inv: float | None = None
@@ -503,6 +572,7 @@ class RouteReplayFrame:
     camera_device_type: str | None = None
     camera_sensor: str | None = None
     camera_calibration_euler: tuple[float, float, float] | None = None
+    wide_camera_from_device_euler: tuple[float, float, float] | None = None
     road_transform_trans: tuple[float, float, float] | None = None
     road_transform_std: tuple[float, float, float] | None = None
     camera_odometry_valid: bool | None = None
@@ -527,6 +597,13 @@ class RouteReplayFrame:
     cutin_debug_text: str = "NEW CUTIN: waiting"
     recorded_cutin_active: bool = False
     recorded_cutin_sound: bool = False
+    trip_report: TripReportState | None = None
+    cpu_usage_percent: float | None = None
+    cpu_temp_c: float | None = None
+    memory_used_percent: float | None = None
+    disk_used_percent: float | None = None
+    alert: ClusterAlert | None = None
+    car_fingerprint: str = ""
 
 
 @dataclass
@@ -753,7 +830,9 @@ class RouteReplaySource:
         self.times: list[float] = []
         self.duration = 0.0
         self.video_segments: list[RouteVideoSegment] = []
-        self._video_reader = RouteVideoFrameReader(self.video_segments)
+        self.wide_video_segments: list[RouteVideoSegment] = []
+        self._video_stream = "road"
+        self._video_reader = RouteVideoFrameReader(self.video_segments, self._video_stream)
         self._preload_worker = RouteLogPreloadWorker(self.corner_source)
         self._next_file_index = 0
         self._loaded_chunks: list[RouteReplayChunk] = []
@@ -794,23 +873,24 @@ class RouteReplaySource:
         playback_seconds: float,
         loop: bool = False,
         include_overlay: bool = False,
+        camera_view_mode: int = CLUSTER_CAMERA_VIEW_MODE_ROAD_CAMERA,
     ) -> ClusterUiState:
         if loop and self._end_of_route and self.duration > 0.0:
             playback_seconds %= self.duration
         self._ensure_loaded(playback_seconds)
         if self.duration <= 0.0:
             state = self._frame_to_state(self.frames[0])
-            return self._with_overlay(state, self.frames[0], 0.0, loop) if include_overlay else state
+            return self._with_overlay(state, self.frames[0], 0.0, loop, camera_view_mode) if include_overlay else state
         if not loop or self._end_of_route:
             playback_seconds = clamp(playback_seconds, 0.0, self.duration)
 
         right_index = bisect_right(self.times, playback_seconds)
         if right_index <= 0:
             state = self._frame_to_state(self.frames[0])
-            return self._with_overlay(state, self.frames[0], playback_seconds, loop) if include_overlay else state
+            return self._with_overlay(state, self.frames[0], playback_seconds, loop, camera_view_mode) if include_overlay else state
         if right_index >= len(self.frames):
             state = self._frame_to_state(self.frames[-1])
-            return self._with_overlay(state, self.frames[-1], playback_seconds, loop) if include_overlay else state
+            return self._with_overlay(state, self.frames[-1], playback_seconds, loop, camera_view_mode) if include_overlay else state
 
         left = self.frames[right_index - 1]
         right = self.frames[right_index]
@@ -818,7 +898,7 @@ class RouteReplaySource:
         amount = clamp((playback_seconds - left.t) / span, 0.0, 1.0)
         frame = blend_frames(left, right, amount)
         state = self._frame_to_state(frame)
-        return self._with_overlay(state, frame, playback_seconds, loop) if include_overlay else state
+        return self._with_overlay(state, frame, playback_seconds, loop, camera_view_mode) if include_overlay else state
 
     def close(self) -> None:
         self._preload_generation += 1
@@ -1014,17 +1094,18 @@ class RouteReplaySource:
         return True
 
     def _append_video_segment(self, file_path: Path, chunk: RouteReplayChunk) -> None:
-        video_path = file_path.parent / "qcamera.ts"
-        if not video_path.exists():
-            return
-        self.video_segments.append(
-            RouteVideoSegment(
-                index=segment_index(file_path),
-                path=video_path,
-                start_t=chunk.start_t,
-                end_t=chunk.end_t,
+        for stream, segments in (("road", self.video_segments), ("wide", self.wide_video_segments)):
+            video_path = route_video_path_for_stream(file_path.parent, stream)
+            if video_path is None:
+                continue
+            segments.append(
+                RouteVideoSegment(
+                    index=segment_index(file_path),
+                    path=video_path,
+                    start_t=chunk.start_t,
+                    end_t=chunk.end_t,
+                )
             )
-        )
 
     def _trim_loaded_chunks(self, playback_seconds: float) -> None:
         removed = False
@@ -1056,7 +1137,9 @@ class RouteReplaySource:
         self.times = []
         self.duration = 0.0
         self.video_segments = []
-        self._video_reader = RouteVideoFrameReader(self.video_segments)
+        self.wide_video_segments = []
+        self._video_stream = "road"
+        self._video_reader = RouteVideoFrameReader(self.video_segments, self._video_stream)
         self._next_file_index = 0
         self._loaded_chunks = []
         self._loaded_file_count = 0
@@ -1068,8 +1151,9 @@ class RouteReplaySource:
         frame: RouteReplayFrame,
         playback_seconds: float,
         loop: bool,
+        camera_view_mode: int,
     ) -> ClusterUiState:
-        overlay = self._route_overlay(frame, state, playback_seconds, loop)
+        overlay = self._route_overlay(frame, state, playback_seconds, loop, camera_view_mode)
         return replace(state, route_overlay=overlay)
 
     def _route_overlay(
@@ -1078,10 +1162,13 @@ class RouteReplaySource:
         state: ClusterUiState,
         playback_seconds: float,
         loop: bool,
+        camera_view_mode: int,
     ) -> RouteOverlay:
         shown_time = playback_seconds % self.duration if loop and self.duration > 0.0 else playback_seconds
         shown_time = clamp(shown_time, 0.0, self.duration)
-        segment = route_video_segment_at(self.video_segments, shown_time)
+        self._select_route_video_stream(camera_view_mode, state.speed_kph, shown_time)
+        active_segments = self.wide_video_segments if self._video_stream == "wide" else self.video_segments
+        segment = route_video_segment_at(active_segments, shown_time)
         segment_label = "--" if segment is None or segment.index is None else str(segment.index)
         video_frame = self._video_reader.frame_at(shown_time) if self._video_reader is not None else None
         signal_text = ("L" if frame.left_signal else "-") + ("R" if frame.right_signal else "-")
@@ -1125,16 +1212,41 @@ class RouteReplaySource:
         )
 
         if video_frame is None:
-            status = self._video_reader.status_text() if self._video_reader is not None else "qcamera unavailable"
-            return RouteOverlay(video_status=status, cutin_status=frame.cutin_debug_text, data_lines=data_lines)
+            status = self._video_reader.status_text() if self._video_reader is not None else "camera unavailable"
+            return RouteOverlay(
+                video_status=status,
+                camera_stream=self._video_stream,
+                cutin_status=frame.cutin_debug_text,
+                data_lines=data_lines,
+            )
         return RouteOverlay(
             video_rgba=video_frame.rgba,
             video_width=video_frame.width,
             video_height=video_frame.height,
             video_frame_id=video_frame.frame_id,
+            camera_stream=self._video_stream,
             cutin_status=frame.cutin_debug_text,
             data_lines=data_lines,
         )
+
+    def _select_route_video_stream(self, camera_view_mode: int, speed_kph: float, playback_seconds: float) -> None:
+        currently_wide = self._video_stream == "wide"
+        prefer_wide = cluster_camera_view_prefers_wide(camera_view_mode, speed_kph, currently_wide)
+        road_available = route_video_segment_at(self.video_segments, playback_seconds) is not None
+        wide_available = route_video_segment_at(self.wide_video_segments, playback_seconds) is not None
+        next_stream = "wide" if (prefer_wide and wide_available) or (not road_available and wide_available) else "road"
+        if next_stream == self._video_stream:
+            return
+        if self._video_reader is not None:
+            self._video_reader.close()
+        self._video_stream = next_stream
+        segments = self.wide_video_segments if next_stream == "wide" else self.video_segments
+        self._video_reader = RouteVideoFrameReader(segments, next_stream)
+
+
+def route_video_path_for_stream(folder: Path, stream: str) -> Path | None:
+    filenames = ROUTE_WIDE_VIDEO_FILENAMES if stream == "wide" else ROUTE_ROAD_VIDEO_FILENAMES
+    return next((candidate for name in filenames if (candidate := folder / name).is_file()), None)
 
 
 def route_video_ffmpeg_path() -> str | None:
@@ -1157,27 +1269,28 @@ def route_video_ffmpeg_path() -> str | None:
 
 
 class RouteVideoFrameReader:
-    def __init__(self, segments: list[RouteVideoSegment]) -> None:
+    def __init__(self, segments: list[RouteVideoSegment], stream_name: str = "road") -> None:
         self.segments = segments
+        self.stream_name = stream_name
         self._ffmpeg = route_video_ffmpeg_path()
         self._process: subprocess.Popen[bytes] | None = None
         self._segment_key: tuple[int | None, str, float, float] | None = None
         self._frame_index = -1
         self._last_frame: RouteVideoFrame | None = None
-        self._status = "qcamera waiting"
+        self._status = f"{self.stream_name} camera waiting"
 
     def frame_at(self, playback_seconds: float) -> RouteVideoFrame | None:
         segment = route_video_segment_at(self.segments, playback_seconds)
         if segment is None:
             self._close_process()
-            self._status = "qcamera missing"
+            self._status = f"{self.stream_name} camera missing"
             return None
         if not segment.path.exists():
             self._close_process()
-            self._status = "qcamera file missing"
+            self._status = f"{self.stream_name} camera file missing"
             return None
         if self._ffmpeg is None:
-            self._status = "qcamera ffmpeg missing"
+            self._status = f"{self.stream_name} camera ffmpeg missing"
             return None
 
         local_time_s = clamp(playback_seconds - segment.start_t, 0.0, max(0.0, segment.end_t - segment.start_t))
@@ -1199,7 +1312,7 @@ class RouteVideoFrameReader:
         return self._last_frame
 
     def status_text(self) -> str:
-        return self._status or "qcamera unavailable"
+        return self._status or f"{self.stream_name} camera unavailable"
 
     def close(self) -> None:
         self._close_process()
@@ -1207,7 +1320,7 @@ class RouteVideoFrameReader:
     def _open_segment(self, segment: RouteVideoSegment, start_frame: int) -> bool:
         self._close_process()
         if self._ffmpeg is None:
-            self._status = "qcamera ffmpeg missing"
+            self._status = f"{self.stream_name} camera ffmpeg missing"
             return False
         seek_s = max(0.0, start_frame / ROUTE_VIDEO_FPS)
         command = [
@@ -1239,24 +1352,24 @@ class RouteVideoFrameReader:
                 stderr=subprocess.DEVNULL,
             )
         except OSError as exc:
-            self._status = f"qcamera ffmpeg failed: {exc}"
+            self._status = f"{self.stream_name} camera ffmpeg failed: {exc}"
             self._process = None
             return False
         self._segment_key = self._key_for_segment(segment)
         self._frame_index = start_frame - 1
         self._last_frame = None
-        self._status = "qcamera starting"
+        self._status = f"{self.stream_name} camera starting"
         return True
 
     def _read_next_frame(self) -> bool:
         process = self._process
         if process is None or process.stdout is None:
-            self._status = "qcamera unavailable"
+            self._status = f"{self.stream_name} camera unavailable"
             return False
         frame_size = ROUTE_VIDEO_DECODE_WIDTH * ROUTE_VIDEO_DECODE_HEIGHT * 4
         data = self._read_exact(process.stdout, frame_size)
         if data is None:
-            self._status = "qcamera ended"
+            self._status = f"{self.stream_name} camera ended"
             self._close_process()
             return False
         self._frame_index += 1
@@ -1378,6 +1491,10 @@ class RouteLogParser:
         self.active_lane_line: bool | None = None
         self.selfdrive_enabled: bool | None = None
         self.controls_enabled: bool | None = None
+        self.alert: ClusterAlert | None = None
+        self.wheelbase_m = 2.7
+        self.steer_ratio = 15.0
+        self.trip_report_tracker = TripReportTracker()
         self.lane_width_m = DEFAULT_LANE_WIDTH_M
         self.left_lane_y_m: float | None = None
         self.right_lane_y_m: float | None = None
@@ -1433,7 +1550,12 @@ class RouteLogParser:
         self.vision_yaw_rate_std_rps: float | None = None
         self.camera_device_type: str | None = None
         self.camera_sensor: str | None = None
+        self.cpu_usage_percent: float | None = None
+        self.cpu_temp_c: float | None = None
+        self.memory_used_percent: float | None = None
+        self.disk_used_percent: float | None = None
         self.camera_calibration_euler: tuple[float, float, float] | None = None
+        self.wide_camera_from_device_euler: tuple[float, float, float] | None = None
         self.road_transform_trans: tuple[float, float, float] | None = None
         self.road_transform_std: tuple[float, float, float] | None = None
         self.camera_odometry_valid: bool | None = None
@@ -1446,6 +1568,7 @@ class RouteLogParser:
         self.longitudinal_plan_allow_throttle: bool | None = None
         self.longitudinal_plan_allow_brake: bool | None = None
         self.traffic_state = 0
+        self.driving_mode: int | None = None
         self.longitudinal_t_follow_s: float | None = None
         self.longitudinal_desired_distance_m: float | None = None
         self.longitudinal_v_target_kph: float | None = None
@@ -1486,6 +1609,7 @@ class RouteLogParser:
         self.adrv_lane_changing_t = -999.0
         self.corner_radar_supported = False
         self.car_brand = ""
+        self.car_fingerprint = ""
         self.corner_radar_tracks_seen = False
         self.raw_corner_tracker = StableCornerObjectTracker()
         self.raw_corner_objects: dict[tuple[str, int], RawCornerObject] = {}
@@ -1521,7 +1645,10 @@ class RouteLogParser:
             elif event_type in ("navInstructionCarrot", "navInstruction"):
                 self._update_nav_instruction(getattr(event, event_type), event_t)
             elif event_type == "longitudinalPlan":
-                self._update_longitudinal_plan(event.longitudinalPlan)
+                self._update_longitudinal_plan(
+                    event.longitudinalPlan,
+                    bool(safe_get(event, "valid", True)),
+                )
             elif event_type == "controlsState":
                 self._update_controls_state(event.controlsState)
             elif event_type == "selfdriveState":
@@ -1535,7 +1662,7 @@ class RouteLogParser:
             elif event_type == "cameraOdometry":
                 self._update_camera_odometry(event.cameraOdometry, bool(safe_get(event, "valid", True)))
             elif event_type == "livePose":
-                self._update_cutin_live_pose(event.livePose)
+                self._update_live_pose(event.livePose, event_t)
             elif event_type == "liveCalibration":
                 self._update_live_calibration(event.liveCalibration, bool(safe_get(event, "valid", True)))
             elif event_type == "carParams":
@@ -1618,8 +1745,25 @@ class RouteLogParser:
             detected_vehicles = tuple((*detected_vehicles, *self.cutin_detections))
         radar_points = self._radar_points_from_current_state(event_t)
         tpms = tpms_info_from_car_state(car_state)
+        ev_mode_valid = bool(safe_get(car_state, "evModeValid", False))
+        ev_mode_active = ev_mode_valid and bool(safe_get(car_state, "evModeActive", False))
+        selfdrive_enabled = (
+            self.selfdrive_enabled
+            if self.selfdrive_enabled is not None
+            else bool(self.controls_enabled)
+        )
+        trip_report = self.trip_report_tracker.update(
+            event_t,
+            speed_mps,
+            accel_mps2,
+            steering_angle_deg,
+            selfdrive_enabled,
+            self.wheelbase_m,
+            self.steer_ratio,
+        )
 
         return RouteReplayFrame(
+            car_fingerprint=self.car_fingerprint,
             t=event_t,
             speed_kph=speed_kph,
             accel_mps2=accel_mps2,
@@ -1670,8 +1814,11 @@ class RouteLogParser:
             radar_points=radar_points,
             corner_radar_supported=self.corner_radar_active_for_display(),
             tpms=tpms,
+            ev_mode_valid=ev_mode_valid,
+            ev_mode_active=ev_mode_active,
             display_speed_kph=display_speed_kph,
             traffic_state=self.traffic_state,
+            driving_mode=self.driving_mode,
             planned_speed_kph=self.planned_speed_kph,
             planned_accel_mps2=self.planned_accel_mps2,
             planned_curvature_m_inv=self.model_action_curvature_m_inv,
@@ -1708,7 +1855,12 @@ class RouteLogParser:
             vision_yaw_rate_std_rps=self.vision_yaw_rate_std_rps,
             camera_device_type=self.camera_device_type,
             camera_sensor=self.camera_sensor,
+            cpu_usage_percent=self.cpu_usage_percent,
+            cpu_temp_c=self.cpu_temp_c,
+            memory_used_percent=self.memory_used_percent,
+            disk_used_percent=self.disk_used_percent,
             camera_calibration_euler=self.camera_calibration_euler,
+            wide_camera_from_device_euler=self.wide_camera_from_device_euler,
             road_transform_trans=self.road_transform_trans,
             road_transform_std=self.road_transform_std,
             camera_odometry_valid=self.camera_odometry_valid,
@@ -1733,6 +1885,8 @@ class RouteLogParser:
             cutin_debug_text=self.cutin_debug_text,
             recorded_cutin_active=event_t - self.recorded_cutin_t <= RECORDED_CUTIN_REPLAY_HOLD_S,
             recorded_cutin_sound=event_t - self.recorded_cutin_sound_t <= RECORDED_CUTIN_REPLAY_HOLD_S,
+            trip_report=trip_report,
+            alert=self.alert,
         )
 
     def _display_speed_kph_from_car_state(self, car_state: Any, fallback_speed_mps: float) -> float:
@@ -1880,7 +2034,7 @@ class RouteLogParser:
             self.nav_speed_limit_kph = None
             self.nav_speed_limit_t = -999.0
 
-    def _update_longitudinal_plan(self, longitudinal_plan: Any) -> None:
+    def _update_longitudinal_plan(self, longitudinal_plan: Any, valid: bool = True) -> None:
         self.longitudinal_plan_source = enum_text(
             safe_get(longitudinal_plan, "longitudinalPlanSource", self.longitudinal_plan_source or "")
         ) or self.longitudinal_plan_source
@@ -1908,6 +2062,8 @@ class RouteLogParser:
         traffic_state = safe_optional_int(longitudinal_plan, "trafficState")
         if traffic_state in (0, 1, 2):
             self.traffic_state = traffic_state
+        driving_mode = safe_optional_int(longitudinal_plan, "myDrivingMode")
+        self.driving_mode = driving_mode if valid and driving_mode in (1, 2, 3, 4) else None
         t_follow = safe_optional_float(longitudinal_plan, "tFollow")
         if t_follow is not None and 0.0 <= t_follow <= 5.0:
             self.longitudinal_t_follow_s = t_follow
@@ -1943,8 +2099,9 @@ class RouteLogParser:
             yaw_std = finite_float(rot_std[2])
             if yaw_std is not None:
                 self.vision_yaw_rate_std_rps = clamp(yaw_std, 0.0, 2.0)
-        if self.camera_calibration_euler is None:
-            self.camera_calibration_euler = three_float_tuple(safe_get(camera_odometry, "wideFromDeviceEuler"))
+        wide_from_device_euler = three_float_tuple(safe_get(camera_odometry, "wideFromDeviceEuler"))
+        if wide_from_device_euler is not None and self.wide_camera_from_device_euler is None:
+            self.wide_camera_from_device_euler = wide_from_device_euler
         # cameraOdometry's road height is a noisy per-frame vision estimate. Use
         # it only as an initial fallback; liveCalibration supplies the stable
         # installation height and must not be overwritten every model frame.
@@ -1958,6 +2115,9 @@ class RouteLogParser:
         rpy_calib = three_float_tuple(safe_get(live_calibration, "rpyCalib"))
         if rpy_calib is not None:
             self.camera_calibration_euler = rpy_calib
+        wide_from_device_euler = three_float_tuple(safe_get(live_calibration, "wideFromDeviceEuler"))
+        if wide_from_device_euler is not None:
+            self.wide_camera_from_device_euler = wide_from_device_euler
         height_values = safe_get(live_calibration, "height")
         height_m = numeric_tuple(height_values, limit=1, minimum=0.5, maximum=3.0)
         if height_m:
@@ -1986,12 +2146,31 @@ class RouteLogParser:
         enabled = safe_get(selfdrive_state, "enabled", None)
         if enabled is not None:
             self.selfdrive_enabled = bool(enabled)
+        alert_size = safe_enum_int(
+            safe_get(selfdrive_state, "alertSize", 0),
+            ("none", "small", "mid", "full"),
+        )
+        if alert_size > 0:
+            self.alert = ClusterAlert(
+                text1=str(safe_get(selfdrive_state, "alertText1", "") or ""),
+                text2=str(safe_get(selfdrive_state, "alertText2", "") or ""),
+                size=alert_size,
+                status=safe_enum_int(
+                    safe_get(selfdrive_state, "alertStatus", 0),
+                    ("normal", "userprompt", "critical"),
+                ),
+                alert_type=str(safe_get(selfdrive_state, "alertType", "") or ""),
+            )
+        else:
+            self.alert = None
         alert_sound = str(safe_get(selfdrive_state, "alertSound", "none") or "none").lower()
         alert_type = str(safe_get(selfdrive_state, "alertType", "") or "").lower()
         self.recorded_cutin_sound = bool(
             self.recorded_cutin_ids
-            and alert_sound == "prompt"
-            and alert_type.startswith("audioprompt/")
+            and (
+                (alert_sound == "prompt" and alert_type.startswith("audioprompt/"))
+                or (alert_sound == "radarcutin" and alert_type.startswith("radarcutin/"))
+            )
         )
         if self.recorded_cutin_sound:
             self.recorded_cutin_sound_t = event_t
@@ -2008,6 +2187,28 @@ class RouteLogParser:
         device_type = safe_get(device_state, "deviceType", None)
         if device_type is not None:
             self.camera_device_type = str(device_type).strip().lower()
+        cpu_usage = numeric_tuple(
+            safe_get(device_state, "cpuUsagePercent"),
+            limit=64,
+            minimum=0.0,
+            maximum=100.0,
+        )
+        if cpu_usage:
+            self.cpu_usage_percent = sum(cpu_usage) / len(cpu_usage)
+        cpu_temps = numeric_tuple(
+            safe_get(device_state, "cpuTempC"),
+            limit=64,
+            minimum=-50.0,
+            maximum=200.0,
+        )
+        if cpu_temps:
+            self.cpu_temp_c = max(cpu_temps)
+        memory_used_percent = safe_optional_float(device_state, "memoryUsagePercent")
+        if memory_used_percent is not None and 0.0 <= memory_used_percent <= 100.0:
+            self.memory_used_percent = memory_used_percent
+        free_space_percent = safe_optional_float(device_state, "freeSpacePercent")
+        if free_space_percent is not None and 0.0 <= free_space_percent <= 100.0:
+            self.disk_used_percent = 100.0 - free_space_percent
 
     def _update_road_camera_state(self, camera_state: Any) -> None:
         sensor = safe_get(camera_state, "sensor", None)
@@ -2016,9 +2217,19 @@ class RouteLogParser:
 
     def _update_car_params(self, car_params: Any) -> None:
         self.car_brand = str(safe_get(car_params, "brand", "") or "").lower()
+        self.car_fingerprint = str(safe_get(car_params, "carFingerprint", "") or "")
+        wheelbase_m = safe_optional_float(car_params, "wheelbase")
+        if wheelbase_m is not None and 1.5 <= wheelbase_m <= 5.0:
+            self.wheelbase_m = wheelbase_m
+        steer_ratio = safe_optional_float(car_params, "steerRatio")
+        if steer_ratio is not None and 1.0 <= steer_ratio <= 40.0:
+            self.steer_ratio = steer_ratio
         ext_flags = safe_optional_int(car_params, "extFlags")
         if not self.front_radar_only and ext_flags is not None and (ext_flags & CORNER_RADAR_OBJECTS_EXT_FLAGS):
             self.corner_radar_supported = True
+
+    def _update_live_pose(self, live_pose: Any, _event_t: float) -> None:
+        self._update_cutin_live_pose(live_pose)
 
     def corner_radar_active_for_display(self) -> bool:
         return not self.front_radar_only and (self.corner_radar_supported or self.corner_radar_tracks_seen)
@@ -3533,6 +3744,7 @@ def frame_to_state(frame: RouteReplayFrame) -> ClusterUiState:
     )
 
     return ClusterUiState(
+        car_fingerprint=frame.car_fingerprint,
         speed_kph=frame.speed_kph,
         accel_mps2=frame.accel_mps2,
         steering=frame.steering,
@@ -3577,6 +3789,8 @@ def frame_to_state(frame: RouteReplayFrame) -> ClusterUiState:
         radar_points=frame.radar_points,
         corner_radar_supported=frame.corner_radar_supported,
         tpms=frame.tpms,
+        ev_mode_valid=frame.ev_mode_valid,
+        ev_mode_active=frame.ev_mode_valid and frame.ev_mode_active,
         planned_speed_kph=frame.planned_speed_kph,
         planned_accel_mps2=frame.planned_accel_mps2,
         planned_curvature_m_inv=frame.planned_curvature_m_inv,
@@ -3614,6 +3828,7 @@ def frame_to_state(frame: RouteReplayFrame) -> ClusterUiState:
         camera_device_type=frame.camera_device_type,
         camera_sensor=frame.camera_sensor,
         camera_calibration_euler=frame.camera_calibration_euler,
+        wide_camera_from_device_euler=frame.wide_camera_from_device_euler,
         road_transform_trans=frame.road_transform_trans,
         road_transform_std=frame.road_transform_std,
         camera_odometry_valid=frame.camera_odometry_valid,
@@ -3637,8 +3852,15 @@ def frame_to_state(frame: RouteReplayFrame) -> ClusterUiState:
         lateral_plan_curvature_rates=frame.lateral_plan_curvature_rates,
         display_speed_kph=frame.display_speed_kph,
         traffic_state=frame.traffic_state,
+        driving_mode=frame.driving_mode,
+        trip_report=frame.trip_report,
+        cpu_usage_percent=frame.cpu_usage_percent,
+        cpu_temp_c=frame.cpu_temp_c,
+        memory_used_percent=frame.memory_used_percent,
+        disk_used_percent=frame.disk_used_percent,
         recorded_cutin_active=frame.recorded_cutin_active,
         recorded_cutin_sound=frame.recorded_cutin_sound,
+        alert=frame.alert,
     )
 
 
@@ -3728,6 +3950,7 @@ def blend_frames(left: RouteReplayFrame, right: RouteReplayFrame, amount: float)
     else:
         lane_change_progress = discrete.lane_change_progress
     return RouteReplayFrame(
+        car_fingerprint=discrete.car_fingerprint,
         t=lerp(left.t, right.t),
         speed_kph=lerp(left.speed_kph, right.speed_kph),
         display_speed_kph=lerp_optional(left.display_speed_kph, right.display_speed_kph),
@@ -3741,6 +3964,7 @@ def blend_frames(left: RouteReplayFrame, right: RouteReplayFrame, amount: float)
         gear_text=discrete.gear_text,
         cruise_gap=discrete.cruise_gap,
         traffic_state=discrete.traffic_state,
+        driving_mode=discrete.driving_mode,
         lfa_active=discrete.lfa_active,
         active_lane_line=discrete.active_lane_line,
         left_signal=discrete.left_signal,
@@ -3780,6 +4004,8 @@ def blend_frames(left: RouteReplayFrame, right: RouteReplayFrame, amount: float)
         radar_points=discrete.radar_points,
         corner_radar_supported=discrete.corner_radar_supported,
         tpms=discrete.tpms,
+        ev_mode_valid=discrete.ev_mode_valid,
+        ev_mode_active=discrete.ev_mode_valid and discrete.ev_mode_active,
         planned_speed_kph=lerp_optional(left.planned_speed_kph, right.planned_speed_kph),
         planned_accel_mps2=lerp_optional(left.planned_accel_mps2, right.planned_accel_mps2),
         planned_curvature_m_inv=lerp_optional(left.planned_curvature_m_inv, right.planned_curvature_m_inv),
@@ -3816,7 +4042,12 @@ def blend_frames(left: RouteReplayFrame, right: RouteReplayFrame, amount: float)
         vision_yaw_rate_std_rps=lerp_optional(left.vision_yaw_rate_std_rps, right.vision_yaw_rate_std_rps),
         camera_device_type=discrete.camera_device_type,
         camera_sensor=discrete.camera_sensor,
+        cpu_usage_percent=lerp_optional(left.cpu_usage_percent, right.cpu_usage_percent),
+        cpu_temp_c=lerp_optional(left.cpu_temp_c, right.cpu_temp_c),
+        memory_used_percent=lerp_optional(left.memory_used_percent, right.memory_used_percent),
+        disk_used_percent=lerp_optional(left.disk_used_percent, right.disk_used_percent),
         camera_calibration_euler=discrete.camera_calibration_euler,
+        wide_camera_from_device_euler=discrete.wide_camera_from_device_euler,
         road_transform_trans=discrete.road_transform_trans,
         road_transform_std=discrete.road_transform_std,
         camera_odometry_valid=discrete.camera_odometry_valid,
@@ -3841,6 +4072,8 @@ def blend_frames(left: RouteReplayFrame, right: RouteReplayFrame, amount: float)
         cutin_debug_text=discrete.cutin_debug_text,
         recorded_cutin_active=discrete.recorded_cutin_active,
         recorded_cutin_sound=discrete.recorded_cutin_sound,
+        trip_report=discrete.trip_report,
+        alert=discrete.alert,
     )
 
 
@@ -4325,29 +4558,7 @@ def car_state_corner_detections(car_state: Any) -> tuple[DetectedVehicle, ...]:
                 source="carState",
             )
         )
-    if left_blindspot and not car_state_has_near_side_detection(detections, -1.0):
-        detections.append(blindspot_summary_detection("LR", -1.0))
-    if right_blindspot and not car_state_has_near_side_detection(detections, 1.0):
-        detections.append(blindspot_summary_detection("RR", 1.0))
     return tuple(detections)
-
-
-def car_state_has_near_side_detection(detections: list[DetectedVehicle], side: float) -> bool:
-    return any(
-        math.copysign(1.0, vehicle.lateral_m) == side
-        and -8.0 <= vehicle.longitudinal_m <= 8.0
-        for vehicle in detections
-    )
-
-
-def blindspot_summary_detection(label: str, side: float) -> DetectedVehicle:
-    return DetectedVehicle(
-        label=label,
-        longitudinal_m=BSD_SUMMARY_LONGITUDINAL_M,
-        lateral_m=side * BSD_SUMMARY_LATERAL_M,
-        source="carState",
-        probability=0.85,
-    )
 
 
 def parse_corner_radar_message(
@@ -4499,10 +4710,12 @@ def radar_track_id_is_corner_object(track_id: int | None) -> bool:
 
 def corner_track_label(track_id: int, radar_source: str = "") -> str:
     if is_stable_corner_track_id(track_id):
-        group = "180" if radar_source == "corner180" else "235"
+        group = "180" if radar_source == "corner180" else "430" if radar_source == "corner430" else "235"
         return f"CR{group}_T{track_id}"
     if CORNER_OBJECT_180_TRACK_ID_OFFSET <= track_id < CORNER_OBJECT_180_TRACK_ID_OFFSET + CORNER_OBJECT_180_TRACK_COUNT:
         return f"CR180_{track_id - CORNER_OBJECT_180_TRACK_ID_OFFSET:02d}"
+    if CORNER_OBJECT_430_TRACK_ID_OFFSET <= track_id < CORNER_OBJECT_430_TRACK_ID_OFFSET + CORNER_OBJECT_430_TRACK_COUNT:
+        return f"CR430_{track_id - CORNER_OBJECT_430_TRACK_ID_OFFSET:03d}"
     return f"CR{track_id - CORNER_OBJECT_TRACK_ID_OFFSET:02d}"
 
 
@@ -4982,7 +5195,12 @@ def prepare_schema_copy() -> Path:
     if car_schema is None:
         raise RuntimeError(f"openpilot car schema not found near: {openpilot_root}")
 
-    schema_dir = Path(tempfile.gettempdir()) / ROUTE_SCHEMA_CACHE_NAME
+    schema_dir_override = os.environ.get(ROUTE_SCHEMA_CACHE_ENV)
+    schema_dir = (
+        Path(schema_dir_override)
+        if schema_dir_override
+        else Path(tempfile.gettempdir()) / ROUTE_SCHEMA_CACHE_NAME
+    )
     include_dir = schema_dir / "include"
     include_dir.mkdir(parents=True, exist_ok=True)
     for name in ("log.capnp", "custom.capnp", "deprecated.capnp"):
@@ -5036,6 +5254,19 @@ def safe_get(obj: Any, name: str, default: Any = None) -> Any:
         return getattr(obj, name)
     except Exception:
         return default
+
+
+def safe_enum_int(value: Any, names: tuple[str, ...], default: int = 0) -> int:
+    raw = safe_get(value, "raw", value)
+    try:
+        parsed = int(raw)
+    except (TypeError, ValueError):
+        normalized = str(raw or "").replace("_", "").lower()
+        try:
+            parsed = names.index(normalized)
+        except ValueError:
+            return default
+    return parsed if 0 <= parsed < len(names) else default
 
 
 def safe_float(obj: Any, name: str, default: float) -> float:

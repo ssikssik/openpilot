@@ -16,6 +16,7 @@ from openpilot.selfdrive.carrot.carrot_navi import (
   ClusterNaviMapParamReader,
   CarrotNaviReceiver,
   DISCOVERY_PORT,
+  MAP_SCREEN_CENTER_Y_RATIO_DEFAULT,
   PROTOCOL_VERSION,
   build_manifest,
   create_app,
@@ -137,6 +138,7 @@ def test_manifest_disables_only_cluster_unused_images():
   assert [stream["stream_handle"] for stream in manifest["streams"]] == list(range(1, 29))
   map_stream = next(stream for stream in manifest["streams"] if stream["kind"] == "render")
   assert map_stream["params"]["map_theme"] == "auto"
+  assert map_stream["params"]["screen_center_y_ratio"] == 0.8
 
   invalid_requirements = requirements_query()
   invalid_requirements["catalog_revision"] = 2
@@ -151,6 +153,7 @@ def test_manifest_requests_configured_map_appearance():
     map_type="satellite",
     map_hz=60,
     map_bitrate_kbps=12000,
+    screen_center_y_ratio=0.68,
   )
   map_stream = next(stream for stream in manifest["streams"] if stream["kind"] == "render")
   crossroad_streams = [
@@ -162,6 +165,7 @@ def test_manifest_requests_configured_map_appearance():
   assert map_stream["params"]["map_type"] == "satellite"
   assert map_stream["params"]["fps"] == 60
   assert map_stream["params"]["h264_bitrate_kbps"] == 12000
+  assert map_stream["params"]["screen_center_y_ratio"] == 0.68
   assert len(crossroad_streams) == 2
   assert all(stream["params"]["theme"] == "dark" for stream in crossroad_streams)
 
@@ -173,6 +177,8 @@ def test_manifest_requests_configured_map_appearance():
     build_manifest("12345678", map_hz=61)
   with pytest.raises(ValueError, match="bitrate"):
     build_manifest("12345678", map_bitrate_kbps=12001)
+  with pytest.raises(ValueError, match="screen center ratio"):
+    build_manifest("12345678", screen_center_y_ratio=0.49)
 
 
 def test_cluster_navi_map_params_and_receiver_updates_next_manifest():
@@ -181,6 +187,7 @@ def test_cluster_navi_map_params_and_receiver_updates_next_manifest():
       "ClusterNaviMapTheme": 2,
       "ClusterNaviMapType": 1,
       "ClusterNaviMapFps": 3,
+      "CarrotNaviHudMapProfile": 1,
     }
 
     def get_int(self, key):
@@ -191,7 +198,7 @@ def test_cluster_navi_map_params_and_receiver_updates_next_manifest():
     map_theme="dark", map_type="normal", map_hz=10, map_bitrate_kbps=3000,
   )
 
-  assert reader() == ("light", "satellite", 30, 6000)
+  assert reader() == ("light", "satellite", 30, 6000, 0.68)
   assert receiver.set_map_config(*reader()) is True
   assert receiver.set_map_config(*reader()) is False
 
@@ -201,10 +208,12 @@ def test_cluster_navi_map_params_and_receiver_updates_next_manifest():
   assert map_stream["params"]["map_type"] == "satellite"
   assert map_stream["params"]["fps"] == 30
   assert map_stream["params"]["h264_bitrate_kbps"] == 6000
+  assert map_stream["params"]["screen_center_y_ratio"] == 0.68
   assert receiver.health()["map_theme"] == "light"
   assert receiver.health()["map_type"] == "satellite"
   assert receiver.health()["map_hz"] == 30
   assert receiver.health()["map_bitrate_kbps"] == 6000
+  assert receiver.health()["screen_center_y_ratio"] == 0.68
 
 
 def test_cluster_navi_map_fps_modes_and_automatic_bitrate_resolution():
@@ -384,7 +393,7 @@ def test_safe_websocket_error_send_ignores_closing_transport():
 
 
 def test_map_param_change_reconnects_websocket_with_new_manifest():
-  map_config = ["dark", "normal", 10, 3000]
+  map_config = ["dark", "normal", 10, 3000, MAP_SCREEN_CENTER_Y_RATIO_DEFAULT]
 
   async def scenario():
     receiver = CarrotNaviReceiver(
@@ -402,7 +411,7 @@ def test_map_param_change_reconnects_websocket_with_new_manifest():
       first_map = next(stream for stream in first_manifest["streams"] if stream["kind"] == "render")
       assert first_map["params"]["map_type"] == "normal"
 
-      map_config[:] = ["light", "satellite", 60, 12000]
+      map_config[:] = ["light", "satellite", 60, 12000, MAP_SCREEN_CENTER_Y_RATIO_DEFAULT]
       message = await first_control.receive(timeout=2.0)
       assert message.type in (WSMsgType.CLOSE, WSMsgType.CLOSED)
 
@@ -599,6 +608,77 @@ async def test_websocket_negotiation_and_json_receive():
       await item.close()
     if control is not None:
       await control.close()
+    await client.close()
+
+
+@pytest.mark.asyncio
+async def test_second_control_cannot_invalidate_active_navigation_and_release_allows_reconnect():
+  receiver = CarrotNaviReceiver()
+  client = TestClient(TestServer(create_app(receiver)))
+  await client.start_server()
+  sockets = []
+  try:
+    first = await client.ws_connect('/api/navi/ws/v2/control/first')
+    sockets.append(first)
+    await first.send_json(requirements_query())
+    manifest = await first.receive_json()
+    session_id = manifest['session_id']
+    vehicle = next(s for s in manifest['streams'] if s['name'] == 'vehicle')
+    item = await client.ws_connect(f'/api/navi/ws/v2/json/{session_id}/vehicle')
+    sockets.append(item)
+    async def publish(sequence):
+      await item.send_json(dict(type='item_update', protocol_version=2, session_id=session_id,
+                               manifest_revision=manifest['revision'], schema_version=1,
+                               kind='json', name='vehicle', stream_handle=vehicle['stream_handle'],
+                               sequence=sequence, source_timestamp_ms=1234, sent_at_ms=1235,
+                               present=True, value={'speed_kph': 42.}))
+      for _ in range(100):
+        if receiver.health()['session_received_count'] == sequence:
+          return
+        await asyncio.sleep(.005)
+      pytest.fail('original navigation stream stopped receiving')
+    await publish(1)
+    second = await client.ws_connect('/api/navi/ws/v2/control/second')
+    sockets.append(second)
+    await second.send_json(requirements_query())
+    error = await second.receive_json()
+    assert error['code'] == 'receiver_busy' and error['recoverable']
+    assert (await second.receive(timeout=1)).type in (WSMsgType.CLOSE, WSMsgType.CLOSED)
+    assert receiver.health()['session_id'] == session_id
+    assert receiver.health()['error'] is None
+    await publish(2)
+    await first.close()
+    for _ in range(100):
+      if receiver.health()['control_connections'] == 0:
+        break
+      await asyncio.sleep(.005)
+    third = await client.ws_connect('/api/navi/ws/v2/control/third')
+    sockets.append(third)
+    await third.send_json(requirements_query())
+    replacement = await third.receive_json()
+    assert replacement['type'] == 'subscription_manifest'
+    assert replacement['session_id'] != session_id
+  finally:
+    for ws in sockets:
+      await ws.close()
+    await client.close()
+
+
+@pytest.mark.asyncio
+async def test_unnegotiated_connection_does_not_reserve_navigation_owner():
+  client = TestClient(TestServer(create_app()))
+  await client.start_server()
+  sockets = []
+  try:
+    idle = await client.ws_connect('/api/navi/ws/v2/control/idle')
+    sockets.append(idle)
+    active = await client.ws_connect('/api/navi/ws/v2/control/active')
+    sockets.append(active)
+    await active.send_json(requirements_query())
+    assert (await active.receive_json())['type'] == 'subscription_manifest'
+  finally:
+    for ws in sockets:
+      await ws.close()
     await client.close()
 
 
