@@ -4,6 +4,7 @@ from types import SimpleNamespace as NS
 import numpy as np
 import pytest
 
+from openpilot.selfdrive.navd import navd
 from openpilot.selfdrive.navigation.helpers import NavigationPosition
 from openpilot.selfdrive.navigation.map_client import MapInput
 from openpilot.selfdrive.navigation.mapsd import stock_navi_map_active
@@ -241,7 +242,7 @@ def test_route_source_stock_navi_priority_and_map_input_handshake(monkeypatch):
     pass
 
   sm = SM(
-    carrotMan=NS(vehicleNaviAvailable=True, vehicleNaviAtcActive=True, externalRouteActive=False, xTurnInfo=2, remote='', nGoPosDist=0, nGoPosTime=0, activeCarrot=5),
+    carrotMan=NS(vehicleNaviAvailable=True, xTurnInfo=2, remote='', nGoPosDist=0, nGoPosTime=0, activeCarrot=5),
     carrotNavi=NS(connected=False),
     navInstructionCarrot=_inst('turn', 'right', 80.0),
     navRoute=NS(carrotRouteId=777),
@@ -252,23 +253,61 @@ def test_route_source_stock_navi_priority_and_map_input_handshake(monkeypatch):
 
   assert stock_navi_map_active(sm, route_id=777, tracker=None, fresh_tbt=True, enabled=True)
   assert not stock_navi_map_active(sm, route_id=777, tracker=None, fresh_tbt=True, enabled=False)
-  sm['carrotMan'].externalRouteActive = True
+  sm['carrotMan'].remote = '192.168.1.10'
   assert not stock_navi_map_active(sm, route_id=777, tracker=None, fresh_tbt=True, enabled=True)
-  sm['carrotMan'].externalRouteActive = False
+  sm['carrotMan'].remote = ''
   sm['carrotNavi'].connected = True
   assert not stock_navi_map_active(sm, route_id=777, tracker=None, fresh_tbt=True, enabled=True)
   sm['carrotNavi'].connected = False
 
-  # Verify MapInput accepts stock-navi nav_map + navigation when route_id matches.
+  # Verify MapInput accepts stock-navi nav_map and honors NavModelCommand (0=zeroed default, 1=enabled).
   monkeypatch.setattr(map_client.time, 'monotonic', lambda: 10.0)
-  client = MapInput()
+  client = MapInput(nav_command_enabled=False)
   client.client = NS(is_connected=lambda: True, recv=lambda _: None)
   client.image = np.full((SIZE, SIZE), 128, np.uint8)
   client.image_time = 9.9
   client.route_time = 777
-  out = client.update(NS(views={'nav_map': None}), sm, 10.0)
+  out_zero = client.update(NS(views={'nav_map': None}), sm, 10.0)
+  assert 'nav_map' in out_zero and 'navigation' in out_zero
+  assert not out_zero['navigation'].any()
+
+  client_cmd = MapInput(nav_command_enabled=True)
+  client_cmd.client = NS(is_connected=lambda: True, recv=lambda _: None)
+  client_cmd.image = np.full((SIZE, SIZE), 128, np.uint8)
+  client_cmd.image_time = 9.9
+  client_cmd.route_time = 777
+  out = client_cmd.update(NS(views={'nav_map': None}), sm, 10.0)
   assert 'nav_map' in out and 'navigation' in out
   assert out['navigation'][10] == 1.0  # Valhalla 'right' turn
+
+
+def test_navd_ignores_vehicle_navi_bump_and_curve_active_carrot():
+  class SM(dict):
+    pass
+
+  sm = SM(
+    carrotMan=NS(activeCarrot=5, remote='', vehicleNaviAvailable=True),
+    carrotNavi=NS(connected=False),
+  )
+  sm.valid = {'carrotMan': True, 'carrotNavi': True}
+  sm.alive = {'carrotMan': True, 'carrotNavi': True}
+  engine = navd.RouteEngine.__new__(navd.RouteEngine)
+  engine.sm = sm
+  assert not engine._external_nav_active()
+
+  sm['carrotMan'].activeCarrot = 6
+  assert not engine._external_nav_active()
+
+  sm['carrotMan'].activeCarrot = 2
+  assert engine._external_nav_active()
+
+  sm['carrotMan'].activeCarrot = 5
+  sm['carrotMan'].remote = '192.168.1.50'
+  assert engine._external_nav_active()
+
+  sm['carrotMan'].remote = ''
+  sm['carrotNavi'].connected = True
+  assert engine._external_nav_active()
 
 
 @pytest.mark.parametrize('turn_info', [9, 10])
@@ -284,7 +323,7 @@ def test_carplay_tmap_guidance_enables_mapsd_noo_without_atc(turn_info):
       return self.data[key]
 
   sm = RealLikeSubMaster({
-    'carrotMan': NS(vehicleNaviAvailable=True, vehicleNaviAtcActive=False, externalRouteActive=False, xTurnInfo=-1, remote='', nGoPosDist=0, nGoPosTime=0, activeCarrot=0),
+    'carrotMan': NS(vehicleNaviAvailable=True, xTurnInfo=-1, remote='', nGoPosDist=0, nGoPosTime=0, activeCarrot=0),
     'carrotNavi': NS(connected=False),
     'carState': NS(vehicleNaviTurnInfo=turn_info),
   })
@@ -292,6 +331,9 @@ def test_carplay_tmap_guidance_enables_mapsd_noo_without_atc(turn_info):
   sm['carState'].vehicleNaviTurnInfo = -1
   assert not stock_navi_map_active(sm, route_id=777, tracker=None, fresh_tbt=True, enabled=True)
 
+  engine = navd.RouteEngine.__new__(navd.RouteEngine)
+  engine.sm = sm
+  assert not engine._external_nav_active()
 
 
 def test_stock_navi_roundabout_renders_approach_without_inventing_exit():
@@ -415,3 +457,50 @@ def test_carplay_roundabout_far_approach_caches_and_clips_when_close(monkeypatch
   assert r2 is not None
   assert len(calls) == 2
   assert r2[0][:, 1].max() == pytest.approx(_enu_point_to_lonlat(0, 30)[1], abs=0.00002)
+
+
+def _loop_ramp_roads():
+  """Motorway north with a right off-ramp at (0, 100) that bends 90 degrees on a 60 m radius."""
+  arc = [(75 - 60 * math.cos(math.radians(t)), 140 + 60 * math.sin(math.radians(t))) for t in range(0, 91, 10)]
+  return [
+    ([(0, -150), (0, 100), (0, 350)], 'motorway', 'none', True),
+    ([(0, 100), (15, 140)] + arc[1:] + [(200, 200)], 'motorway_link', 'none', True),
+  ]
+
+
+def test_route_curves_finds_apex_radius():
+  from openpilot.selfdrive.navigation.vehicle_navi_route import route_curves
+  t = np.radians(np.arange(0, 91, 5))
+  pts = np.concatenate(([[0.0, -100.0]], np.column_stack((60 - 60 * np.cos(t), 60 * np.sin(t))), [[160.0, 60.0]]))
+  curves = route_curves(pts)
+  assert len(curves) == 1
+  s_apex, radius, _ = curves[0]
+  assert radius == pytest.approx(60.0, rel=0.15)
+  assert 100.0 < s_apex < 100.0 + 0.5 * math.pi * 60.0
+  assert route_curves(np.array([[0.0, 0.0], [0.0, 300.0]])) == []
+
+
+def test_off_ramp_reports_link_curves_ahead_and_follows_progress():
+  renderer = MapRenderer(_FakeMapboxArchive(_loop_ramp_roads()))
+  synth = VehicleNaviRouteSynthesizer()
+  res = synth.synthesize(_gps(0, 0, bearing=0.0, speed=25.0), _inst('off ramp', 'right', 100.0), renderer, now=10.0)
+  assert res is not None
+  status = synth.ramp_status
+  assert status['mono'] == 10.0
+  assert len(status['curves']) == 1
+  dist, radius = status['curves'][0]
+  assert radius == pytest.approx(60.0, rel=0.2)
+  assert 140.0 < dist < 230.0      # 100 m to the junction, then ~40 m straight and into the arc
+  # Locked through the junction: the same apex is reported closer as the car advances.
+  synth.synthesize(_gps(0, 60, bearing=0.0, speed=25.0, t=12.0), _inst('off ramp', 'right', 40.0), renderer, now=12.0)
+  assert synth.ramp_status['curves'][0][0] == pytest.approx(dist - 60.0, abs=8.0)
+
+
+def test_main_road_curves_are_not_ramp_curves():
+  t = np.radians(np.arange(0, 91, 10))
+  bend = [(150 - 150 * math.cos(a), 120 + 150 * math.sin(a)) for a in t]
+  roads = [([(0, -150), (0, 120)] + bend[1:] + [(400, 270)], 'motorway', 'none', True)]
+  renderer = MapRenderer(_FakeMapboxArchive(roads))
+  synth = VehicleNaviRouteSynthesizer()
+  assert synth.synthesize(_gps(0, 0, bearing=0.0, speed=25.0), _inst('off ramp', 'right', 600.0), renderer, now=10.0) is not None
+  assert synth.ramp_status['curves'] == []

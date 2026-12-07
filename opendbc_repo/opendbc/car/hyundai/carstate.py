@@ -13,7 +13,7 @@ from opendbc.car.hyundai.navi_speedcam import SpeedcamPolicy
 from opendbc.car.hyundai.section_average import SectionAverage
 from opendbc.car.hyundai.steering_touch import HyundaiSteeringTouch
 from opendbc.car.hyundai.rear_gap import tbt_bsd_inputs
-from opendbc.car.hyundai.canfd_signals import SteeringRateSign, fresh_values, front_bsd
+from opendbc.car.hyundai.canfd_signals import SteeringRateSign, fresh_values, front_bsd, ev4_lane_position
 from opendbc.car.hyundai.lane_line_time import lane_line_time
 from opendbc.car.hyundai.vehicle_gps import VehicleGPS, register_vehicle_gps
 from opendbc.car.hyundai.values import HyundaiFlags, CAR, DBC, Buttons, CarControllerParams, CAMERA_SCC_CAR, HyundaiExtFlags, \
@@ -189,6 +189,7 @@ VEHICLE_NAVI_ROUTE_EXIT_TURN_INFOS = (1, 2, 3, 4, 7, 8)
 VEHICLE_NAVI_SECTION_ROUTE_EXIT_MARGIN_M = 200.0
 VEHICLE_NAVI_RAMP_TBT_ONLY_START_BEFORE_M = 100.0  # first ramp curve may start this far before the TBT point ...
 VEHICLE_NAVI_RAMP_TBT_ONLY_START_AFTER_M = 250.0   # ... or this far after it
+VEHICLE_NAVI_RAMP_TBT_ONLY_PASSED_EXIT_M = 300.0
 VEHICLE_NAVI_RAMP_ENTRY_YAW_RAD_S = 0.018  # About 1 deg/s, toward the matched exit
 VEHICLE_NAVI_RAMP_PROMOTED_TIMEOUT_NS = 12_000_000_000
 VEHICLE_NAVI_HDA_TIMEOUT_NS = 2_000_000_000
@@ -395,6 +396,8 @@ class CarState(CarStateBase):
     self.vehicleNaviCurves = []
     self.vehicleNaviRampCurves = []
     self.vehicleNaviJunctions = []
+    self.vehicleNaviExitPoints = []
+    self.vehicleNaviPassedExit = None
     self.vehicleNaviRampHoldSide = 0
     self.vehicleNaviRampHoldUntilNanos = 0
     self.vehicleNaviRampHoldTbtPosition = None
@@ -1325,6 +1328,8 @@ class CarState(CarStateBase):
     self.vehicleNaviCurves = []
     self.vehicleNaviRampCurves = []
     self.vehicleNaviJunctions = []
+    self.vehicleNaviExitPoints = []
+    self.vehicleNaviPassedExit = None
     self.vehicleNaviRampHoldSide = 0
     self.vehicleNaviRampHoldUntilNanos = 0
     self.vehicleNaviRampHoldTbtPosition = None
@@ -1455,7 +1460,30 @@ class CarState(CarStateBase):
       "source": "stub",
     }
 
+  def _record_vehicle_navi_exit_point(self, junction):
+    # Keep raw exit branch points (stubs) and exit tapers with their own positions. The merged junction list
+    # below folds a stub into a nearby taper and drops the branch position, so the earlier-exit lane-change
+    # guard could not tell where an earlier exit actually leaves (Manjong JCT).
+    if junction["type"] != 1:
+      return
+    source = 1 if junction["source"] == "stub" else 2
+    position = self.totalDistance + junction["offset"]
+    if not hasattr(self, "vehicleNaviExitPoints"):
+      self.vehicleNaviExitPoints = []
+    for point in self.vehicleNaviExitPoints:
+      if point["source"] == source and abs(point["position"] - position) < 60.0:
+        point["position"] = position
+        point["length"] = junction["length"]
+        if junction["side"] in (1, 2):
+          point["side"] = junction["side"]
+        return
+    self.vehicleNaviExitPoints.append({"source": source, "side": junction["side"], "position": position,
+                                       "length": junction["length"]})
+    self.vehicleNaviExitPoints.sort(key=lambda item: item["position"])
+    del self.vehicleNaviExitPoints[VEHICLE_NAVI_MAX_JUNCTIONS:]
+
   def _add_vehicle_navi_junction(self, junction):
+    self._record_vehicle_navi_exit_point(junction)
     target = self.totalDistance + junction["offset"]
     length = junction["length"]
     end = target + max(30.0 if junction["source"] == "stub" else 0.0, length)
@@ -1652,6 +1680,15 @@ class CarState(CarStateBase):
     return int(self.hda_info_4a3.get("LinkClass", 0)), int(self.hda_info_4a3.get("Frwinfo", 0)), True
 
   def _update_vehicle_navi_junction_output(self, ret, link_class, frw_info, hda_fresh):
+    self.vehicleNaviExitPoints = [p for p in getattr(self, "vehicleNaviExitPoints", [])
+                                  if p["position"] + p["length"] >= self.totalDistance - 60.0]
+    ret.vehicleNaviExitPoints = [{"source": p["source"], "side": p["side"], "distance": float(p["position"] - self.totalDistance),
+                                  "length": float(p["length"])} for p in self.vehicleNaviExitPoints]
+    passed_exits = [j for j in self.vehicleNaviJunctions
+                    if j["end"] < self.totalDistance and j["type"] == 1 and j["side"] in (1, 2)]
+    if passed_exits:
+      last = max(passed_exits, key=lambda j: j["end"])
+      self.vehicleNaviPassedExit = (last["side"], last["end"])
     self.vehicleNaviJunctions = [j for j in self.vehicleNaviJunctions if j["end"] >= self.totalDistance]
     road_ok = hda_fresh and link_class in VEHICLE_NAVI_CURVE_ALLOWED_LINK_CLASSES
     if road_ok and self.vehicleNaviCurveRouteState in (0, 1):
@@ -1660,7 +1697,7 @@ class CarState(CarStateBase):
         best = min(candidates, key=lambda j: (max(0.0, j["start"] - self.totalDistance), 0 if j["source"] == "taper" else 1))
         ret.vehicleNaviJunctionType = best["type"]
         ret.vehicleNaviJunctionSide = best["side"]
-        ret.vehicleNaviJunctionDistance = max(0.0, best["start"] - self.totalDistance)
+        ret.vehicleNaviJunctionDistance = float(max(0.0, best["start"] - self.totalDistance))
         ret.vehicleNaviJunctionLane = best["lane"]
         return
     if hda_fresh and link_class in VEHICLE_NAVI_CONTROLLED_ACCESS_LINK_CLASSES and frw_info in VEHICLE_NAVI_RAMP_FRWINFO_VALUES:
@@ -1726,8 +1763,17 @@ class CarState(CarStateBase):
       tbt_point = self.totalDistance + tbt_turn_dist
       ramp_starts_at_tbt = any(tbt_point - VEHICLE_NAVI_RAMP_TBT_ONLY_START_BEFORE_M <= curve["target"] <=
                                tbt_point + VEHICLE_NAVI_RAMP_TBT_ONLY_START_AFTER_M for curve in self.vehicleNaviRampCurves)
+      # The junction list is pruned after this runs, so an exit ending in this very frame is still in it.
+      passed = [(j["side"], j["end"]) for j in self.vehicleNaviJunctions
+                if j["type"] == 1 and j["side"] in (1, 2) and j["end"] < self.totalDistance]
+      if getattr(self, "vehicleNaviPassedExit", None) is not None:
+        passed.append(self.vehicleNaviPassedExit)
+      other_side_exit_just_passed = any(side != tbt_exit_side and
+                                        self.totalDistance - end <= VEHICLE_NAVI_RAMP_TBT_ONLY_PASSED_EXIT_M
+                                        for side, end in passed)
       tbt_matches_exit = (self.vehicleNaviCurveRouteState == 0 and frw_info in VEHICLE_NAVI_RAMP_FRWINFO_VALUES and
-                          0 <= tbt_turn_dist <= VEHICLE_NAVI_RAMP_TBT_ONLY_MAX_DISTANCE and ramp_starts_at_tbt)
+                          0 <= tbt_turn_dist <= VEHICLE_NAVI_RAMP_TBT_ONLY_MAX_DISTANCE and ramp_starts_at_tbt and
+                          not other_side_exit_just_passed)
     # Suppress highway lane-change blinker false triggers when active 0x2A3 TBT is guiding straight (9) or elsewhere.
     tbt_suppresses_blinker = tbt_pending or (tbt_has_guidance and not tbt_matches_exit)
 
@@ -1876,7 +1922,9 @@ class CarState(CarStateBase):
       turn_info = 4 if link_class in VEHICLE_NAVI_CONTROLLED_ACCESS_LINK_CLASSES else 2
     elif display_type == 0x41:  # CarPlay TMap straight continuation vs stock-navi highway fork left
       turn_info = 9 if is_carplay_tbt else 3
-    elif display_type in (0x42, 0x93, 0x95, 0xA1, 0xA4, 0x11):  # highway JC/IC fork right, entry/exit/loop ramp right
+    elif display_type == 0x42:  # highway JC/IC fork right; on surface roads CarPlay TMap uses 0x42 for slight right
+      turn_info = 2 if (is_carplay_tbt and link_class not in VEHICLE_NAVI_CONTROLLED_ACCESS_LINK_CLASSES) else 4
+    elif display_type in (0x93, 0x95, 0xA1, 0xA4, 0x11):  # highway JC/IC fork right, entry/exit/loop ramp right
       turn_info = 4
     elif display_type == 0x0D:  # close-range highway/ramp branch graphic (direction = 7.5 deg steps clockwise)
       # TBT_BAR_GRAPH_LEVEL is a distance progress bar (0..15), NOT fork side: 000003a6 seg43 sent
@@ -3388,6 +3436,8 @@ class CarState(CarStateBase):
     ret.standstill = ret.wheelSpeeds.fl <= STANDSTILL_THRESHOLD and ret.wheelSpeeds.rr <= STANDSTILL_THRESHOLD
 
     now = max(cp._last_update_nanos, cp_cam._last_update_nanos)
+    if self.canfd_ev4_navi:
+      ret.vehicleNaviCurrentLane, ret.vehicleNaviLaneCount = ev4_lane_position(cp_cam, now)
     lamp = fresh_values(cp, "BRAKE_LIGHT_412", 0x412, 8, now, 300_000_000)
     brake_light_412 = lamp is not None and lamp["STOP_LAMP"] == 1
     ret.brakeLights = ret.brakePressed or cp.vl["TCS"]["BrakeLight"] == 1 or brake_light_412 or ret.aEgo < -0.5

@@ -737,6 +737,45 @@ def test_ev4_tbt_exit_arms_ramp_profile_without_lane_zone(monkeypatch, route_sta
   assert (ret.vehicleNaviCurveIsRamp and ret.vehicleNaviCurveSpeed == 60.0) == expect_armed
 
 
+@pytest.mark.parametrize("passed_side,passed_ago,expect_armed", [
+  (2, 50.0, False),    # 000003a2 s11: right exit just passed, TBT left fork -> its leftover profile stays off
+  (2, 400.0, True),    # an old right exit no longer matters
+  (1, 50.0, True),     # same side as the TBT fork
+])
+def test_ev4_tbt_only_fork_ignores_profile_of_just_passed_other_side_exit(monkeypatch, passed_side, passed_ago, expect_armed):
+  cs, _, _ = _make_hyundai_state(monkeypatch, CAR.KIA_EV4)
+  cs.totalDistance = 1150.0
+  cs.vehicleNaviCurveRouteState = 0
+  cs.vehicleNaviCurveRouteActive = False
+  cs.vehicleNaviJunctions = [{"type": 1, "start": 1150.0 - passed_ago - 60.0, "end": 1150.0 - passed_ago,
+                              "side": passed_side, "lane": 0, "source": "taper"}]
+  ret = _curve_ret()
+  cs._update_vehicle_navi_junction_output(ret, 1, 2, True)   # the exit is pruned and remembered
+  assert cs.vehicleNaviPassedExit == (passed_side, 1150.0 - passed_ago)
+  cs.vehicleNaviRampCurves = [
+    {"target": 1150.0 + 72.0, "span": 10.0, "curvature": 0.002, "speed": 144.0},
+    {"target": 1150.0 + 230.0, "span": 20.0, "curvature": 0.012, "speed": 60.0},
+  ]
+  ret = _curve_ret()
+  ret.vehicleNaviTurnInfo, ret.vehicleNaviTurnDistance = 3, 41.0
+  cs._update_vehicle_navi_curve_output(ret, 1, 2, True, now_ns=1_000_000_000)
+  assert (cs.vehicleNaviRampHoldSide == 1) == expect_armed
+
+
+def test_ev4_tbt_only_fork_ignores_other_side_exit_ending_this_frame(monkeypatch):
+  cs, _, _ = _make_hyundai_state(monkeypatch, CAR.KIA_EV4)
+  cs.totalDistance = 1150.0
+  cs.vehicleNaviCurveRouteState = 0
+  cs.vehicleNaviCurveRouteActive = False
+  # Not pruned yet: the curve output runs before the junction output in the same frame.
+  cs.vehicleNaviJunctions = [{"type": 1, "start": 1080.0, "end": 1149.0, "side": 2, "lane": 0, "source": "taper"}]
+  cs.vehicleNaviRampCurves = [{"target": 1222.0, "span": 10.0, "curvature": 0.012, "speed": 60.0}]
+  ret = _curve_ret()
+  ret.vehicleNaviTurnInfo, ret.vehicleNaviTurnDistance = 3, 41.0
+  cs._update_vehicle_navi_curve_output(ret, 1, 2, True, now_ns=1_000_000_000)
+  assert cs.vehicleNaviRampHoldSide == 0 and not ret.vehicleNaviCurveIsRamp
+
+
 @pytest.mark.parametrize("exit_near_back_m,expect_promoted", [(50.0, True), (None, False), (450.0, False)])
 def test_ev4_taken_exit_horizon_reset_promotes_armed_ramp_curves(monkeypatch, exit_near_back_m, expect_promoted):
   # 0000039c 11/30 21:52: taking the JC exit reset the stock horizon (0x099 CalculatedRoute=2) and discarded the armed
@@ -1018,7 +1057,6 @@ def test_carrot_planner_atc_active_accepts_stock_navi_tbt():
     carState=SimpleNamespace(leftBlinker=False),
     carrotMan=SimpleNamespace(
       activeCarrot=0,
-      vehicleNaviAtcActive=True,
       xTurnInfo=1,
       xDistToTurn=60,
       atcType="atc left",
@@ -1029,6 +1067,24 @@ def test_carrot_planner_atc_active_accepts_stock_navi_tbt():
   v_cruise, atc_active = planner._update_carrot_man(sm, 40.0, 60.0)
   assert v_cruise == 45.0
   assert atc_active is True
+
+
+def test_maneuver_classifier_imminent_urban_atc_turn_without_wide_edge():
+  from openpilot.selfdrive.controls.lib.desire_lib.maneuver_classifier import classify_maneuver_type
+  cs = SimpleNamespace(vEgo=26.0 / 3.6, aEgo=-0.5)
+  side = SimpleNamespace(
+    lane_available=False,
+    edge_available=False,
+    dist_to_edge_far=1.8,  # urban curb <= 4.0m
+    lane_exist_count=SimpleNamespace(counter=0),
+  )
+  # Beyond 20m -> still waits for edge_far > 4.0
+  assert classify_maneuver_type(2, cs, side, False, "turn right", "lane_change", atc_dist=30.0) == "lane_change"
+  # Within 20m in outer turn lane at turn speed -> transitions directly to "turn"
+  assert classify_maneuver_type(2, cs, side, False, "turn right", "lane_change", atc_dist=18.0) == "turn"
+  # If another lane still exists on the turn side -> does not skip lane change
+  side.lane_available = True
+  assert classify_maneuver_type(2, cs, side, False, "turn right", "lane_change", atc_dist=18.0) == "lane_change"
 
 
 def test_vehicle_bump_active_carrot_does_not_clobber_stock_navi_instruction(monkeypatch):
@@ -1370,3 +1426,34 @@ def test_ev4_093_ignores_branch_path_9_camera_alongside_mainline_path_8_camera(m
 def test_vnavi_curve_reference_speed_matches_external_navi_lookup(radius_m, expected_kph):
   assert CarState._vehicle_navi_curve_reference_speed(1.0 / radius_m) == pytest.approx(expected_kph)
   assert CarState._vehicle_navi_curve_reference_speed(-1.0 / radius_m) == pytest.approx(expected_kph)
+
+
+def test_carplay_tmap_0x42_decodes_slight_right_on_surface_roads_and_fork_on_highway():
+  vals = {"TBT_DISPLAY_TYPE": 0x42, "TBT_SIDE_STREET": 0xFFFF, "TBT_DISTANCE_TURN_POINT": 180, "TBT_SCALE": 0}
+  assert CarState._decode_vehicle_navi_tbt(vals, link_class=0)["turn_info"] == 2   # 3c8 s23/s25 surface road
+  assert CarState._decode_vehicle_navi_tbt(vals, link_class=1)["turn_info"] == 4   # highway
+  assert CarState._decode_vehicle_navi_tbt(vals, link_class=2)["turn_info"] == 4   # 3c7 s47 IC link
+  # Stock navi 0x42 keeps fork right (4) regardless of link_class.
+  stock_vals = {**vals, "TBT_SIDE_STREET": 0}
+  assert CarState._decode_vehicle_navi_tbt(stock_vals, link_class=0)["turn_info"] == 4
+
+
+def test_ev4_exit_points_keep_branch_position_next_to_taper(monkeypatch):
+  # Manjong JCT (000003d0 20:24): the earlier exit's stub sits 286 m past its taper start. The merged junction
+  # list folds the stub into the taper; the exit point list must keep both positions.
+  cs, _, _ = _make_hyundai_state(monkeypatch, CAR.KIA_EV4)
+  cs.totalDistance = 1000.0
+  taper = {"offset": 1300, "path_index": 0, "type": 1, "length": 154.0, "lane": 3, "side": 0, "source": "taper"}
+  stub = {"offset": 1586, "path_index": 0, "type": 1, "length": 0.0, "lane": 0, "side": 2, "source": "stub"}
+  merge = {**stub, "offset": 1700, "type": 2}
+  for junction in (taper, stub, merge, {**stub, "offset": 1590}):
+    cs._add_vehicle_navi_junction(junction)
+  assert len([j for j in cs.vehicleNaviJunctions if j["type"] == 1]) == 1   # merged list unchanged
+  ret = _curve_ret()
+  cs._update_vehicle_navi_junction_output(ret, 1, 0, True)
+  assert [(p["source"], p["side"], round(p["distance"]), p["length"]) for p in ret.vehicleNaviExitPoints] == \
+         [(2, 0, 1300, 154.0), (1, 2, 1590, 0.0)]
+  cs.totalDistance = 2700.0   # stub passed by more than 60 m, taper long gone
+  ret = _curve_ret()
+  cs._update_vehicle_navi_junction_output(ret, 1, 0, True)
+  assert ret.vehicleNaviExitPoints == []
