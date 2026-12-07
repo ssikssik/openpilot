@@ -3,14 +3,19 @@
 use crate::{
     lever::LaneCrossing,
     side::SideState,
-    types::{Input, State, DT, MIN_SPEED},
+    types::{Config, Input, State, DT, MIN_SPEED},
 };
 use serde::{Deserialize, Serialize};
 mod bus_lane;
+mod keep_right;
+mod lane;
+mod merge;
+pub(crate) mod rear;
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
+    pub keep_right_time: i32,
     pub pre_lane: bool,
     pub separate: bool,
     pub stock_pre_lane: bool,
@@ -44,6 +49,7 @@ pub struct Road {
     pub controlled: bool,
     pub prohibited: bool,
     pub junction: bool,
+    pub merge_from_left: bool,
     pub is_exit: bool,
     pub junction_side: u8,
     pub junction_distance: f64,
@@ -54,7 +60,12 @@ pub struct Road {
     pub stock: bool,
     pub lane: u8,
     pub count: u8,
-    pub blind: [bool; 2],
+    pub radar_lane_extent: [f64; 2],
+    pub rear_lateral: [f64; 2],
+    #[serde(rename = "blind", skip_serializing_if = "no_blind_warning")]
+    pub legacy_blind: [bool; 2],
+    pub vision_blind: [bool; 2],
+    pub oem_blind: [bool; 2],
     pub rear_available: bool,
     pub rear_block: [bool; 2],
     pub rear: [f64; 2],
@@ -72,11 +83,19 @@ pub struct Road {
     pub vision: Vec<[f64; 3]>,
 }
 
+fn no_blind_warning(flags: &[bool; 2]) -> bool {
+    *flags == [false; 2]
+}
+
+fn pulse_duration(config: &Config) -> f64 {
+    ((config.delay_tenths * 0.1 + 0.5) / DT).floor().max(10.) * DT
+}
+
 fn window(lanes: u8) -> f64 {
     (2000. + 500. * f64::from(lanes.saturating_sub(1))).min(3500.)
 }
 impl Road {
-    fn known(&self) -> bool {
+    pub(crate) fn known(&self) -> bool {
         self.lane > 0 && self.lane <= self.count && self.count < 15
     }
     fn earlier_exit(&self, d: f64, side: u8) -> bool {
@@ -145,7 +164,12 @@ pub struct Policy {
     track: i64,
     cooldown: f64,
     solid_until: [f64; 2],
-    rear_until: [f64; 2],
+    oem_until: [f64; 2],
+    approach: [rear::Approach; 2],
+    position: lane::Position,
+    keep_right: keep_right::KeepRight,
+    merge: merge::Merge,
+    pub prepare_direction: u8,
     blue_until: f64,
     last_now: Option<f64>,
     started_lane: Option<(u8, u8)>,
@@ -154,6 +178,14 @@ pub struct Policy {
     closest: f64,
     retry_after: f64,
 }
+#[derive(PartialEq, Eq)]
+enum Move {
+    Navigation,
+    Opening,
+    Overtake,
+    KeepRight,
+}
+
 #[derive(Default, Clone, Copy)]
 pub struct Request {
     pub side: u8,
@@ -167,15 +199,26 @@ impl Policy {
         self.track = -1;
     }
     pub fn cancel(&mut self) {
+        self.keep_right.reset();
         self.pass = 0;
         self.return_pending = false;
         self.wait = 0.;
         self.reset_candidate();
     }
+    pub fn lane_position(&self) -> (u8, u8, u8) {
+        (
+            self.position.lane,
+            self.position.count,
+            self.position.confidence,
+        )
+    }
+    pub fn crossed_lane(&mut self, direction: u8) {
+        self.position.completed(direction);
+    }
     pub fn admitted(&mut self, request: Request, i: &Input) {
         if !request.passing {
             if let Some(r) = &i.ev4 {
-                self.started_lane = Some((request.side, r.lane));
+                self.started_lane = Some((request.side, if r.known() { r.lane } else { 0 }));
             }
             self.crossing = LaneCrossing::default();
             self.remaining = i.navigation.x_dist_to_turn;
@@ -183,6 +226,10 @@ impl Policy {
         }
     }
     pub fn finished(&mut self, completed: bool, cfg: &Settings) {
+        self.merge.finish();
+        if self.keep_right.active {
+            self.keep_right.finish(cfg.keep_right_time, false);
+        }
         if self.pass != 0 {
             self.return_pending = completed && self.pass == 1 && cfg.return_after_pass;
             self.pass = 0;
@@ -198,18 +245,20 @@ impl Policy {
     pub fn update(
         &mut self,
         i: &Input,
-        cfg: &Settings,
+        config: &Config,
         sides: [&SideState; 2],
         state: State,
         busy: bool,
         turning: bool,
     ) -> Request {
+        let cfg = &config.ev4;
         let Some(r) = &i.ev4 else {
             return Request::default();
         };
         let now = i.indicator.now;
         let d = i.navigation.x_dist_to_turn;
         self.cooldown = (self.cooldown - DT).max(0.);
+        self.keep_right.tick();
         if self
             .last_now
             .is_some_and(|t| !(0. ..=0.15).contains(&(now - t)))
@@ -222,12 +271,13 @@ impl Policy {
             if lines[s] % 10 == 1 {
                 self.solid_until[s] = now + 1.;
             }
-            // The corner range saturates near 25 m. Without a confirmed
-            // receding track, keep the side occupied through a short dropout.
-            if r.rear[s] > 0. || r.blind[s] {
-                self.rear_until[s] = now + 1.;
+            if cfg.pass {
+                self.approach[s].update(now, r.rear[s]);
+            } else {
+                self.approach[s] = rear::Approach::default();
             }
         }
+        self.position.update(i, r, sides);
         let restricted = bus_lane::status(r);
         if lines[0] / 10 == 3 && restricted != Some(false) {
             self.blue_until = now + 10.;
@@ -238,6 +288,42 @@ impl Policy {
             "fork right" | "atc right" => 2,
             _ => 0,
         };
+        for s in 0..2 {
+            if r.oem_blind[s] && (fork == s as u8 + 1 || now < self.oem_until[s]) {
+                self.oem_until[s] = now + 0.3;
+            }
+        }
+        let pre = if cfg.separate && r.stock {
+            cfg.stock_pre_lane
+        } else {
+            cfg.pre_lane
+        };
+        let known = i.car.can_valid && r.known();
+        let (lane, count) = if known {
+            (r.lane, r.count)
+        } else if self.position.confidence >= 65 && self.position.count >= 2 {
+            (self.position.lane, self.position.count)
+        } else {
+            (0, 0)
+        };
+        let remaining = if fork == 1 {
+            lane.saturating_sub(1)
+        } else {
+            count.saturating_sub(lane)
+        };
+        let lanes_needed = if known { remaining } else { remaining.max(1) };
+        let preparing = i.lateral_active
+            && r.controlled
+            && pre
+            && fork != 0
+            && lanes_needed > 0
+            && d > 0.
+            && d <= window(lanes_needed)
+            && (known || {
+                let side = sides[usize::from(fork - 1)];
+                side.lane_exist_count.counter > 0 || side.lane_change_available_geom
+            });
+        self.prepare_direction = if preparing { fork } else { 0 };
         if let Some((side, _)) = self.started_lane {
             self.crossing.update(&i.model.lane_lines, side == 1);
             self.remaining -= i.car.v_ego.max(0.) * DT;
@@ -247,6 +333,16 @@ impl Policy {
             if self.remaining < -100. && (fork != side || d > self.closest + 100.) {
                 self.started_lane = None;
             }
+        }
+        let route_blocks = !(matches!(
+            kind,
+            "" | "none" | "straight" | "none prepare" | "straight prepare"
+        ) || kind.ends_with(" prepare") && d > 2000.);
+        let merge = self
+            .merge
+            .update(i, r, sides, config, busy, turning, state, route_blocks);
+        if busy && self.keep_right.active {
+            self.keep_right.finish(cfg.keep_right_time, true);
         }
         if busy
             || !i.lateral_active
@@ -269,51 +365,30 @@ impl Policy {
         if executing {
             return Request::default();
         }
-        let pre = if cfg.separate && r.stock {
-            cfg.stock_pre_lane
-        } else {
-            cfg.pre_lane
-        };
-        let freeway = r.controlled && r.known() && pre && fork != 0;
-        let remaining = if fork == 1 {
-            r.lane.saturating_sub(1)
-        } else {
-            r.count.saturating_sub(r.lane)
-        };
-        let preparing = freeway && remaining > 0 && d > 0. && d <= window(remaining);
-        if preparing {
-            self.cancel();
-            let side = usize::from(fork - 1);
-            let outside = remaining == 1 || matches!(lines[side], 15 | 25);
-            let crossed = self.started_lane.is_none_or(|(s, l)| {
-                s != fork
-                    || (self.crossing.since >= 0.
-                        && if fork == 1 { r.lane < l } else { r.lane > l })
-            });
-            if now >= self.retry_after
-                && crossed
-                && !r.prohibited
-                && (!outside || !r.earlier_exit(d, fork))
-                && self.clear_side(i, r, sides[side], side, false)
-            {
-                return Request {
-                    side: fork,
-                    passing: false,
-                };
-            }
-            return Request::default();
+        if merge {
+            self.keep_right.reset();
+            return Request {
+                side: 1,
+                passing: true,
+            };
         }
-        if !cfg.pass
-            || !r.cruise
+        if self.prepare_direction != 0 {
+            self.cancel();
+            // Publish navigation intent while the adjacent lane is occupied. The
+            // FSM checks the live gap again before entering Starting.
+            return Request {
+                side: fork,
+                passing: false,
+            };
+        }
+        if !r.cruise
             || turning
             || r.prohibited
             || !r.controlled
             || (cfg.junction_assist && r.junction)
-            || !(matches!(
-                kind,
-                "" | "none" | "straight" | "none prepare" | "straight prepare"
-            ) || (kind.ends_with(" prepare") && d > 2000.))
+            || route_blocks
         {
+            self.keep_right.reset();
             self.pass = 0;
             self.reset_candidate();
             return Request::default();
@@ -324,7 +399,7 @@ impl Policy {
                 return Request::default();
             }
             self.wait += DT;
-            let clear = self.clear_side(i, r, sides[1], 1, true);
+            let clear = self.clear_side(i, r, sides[1], 1, Move::Overtake);
             self.clear = if clear { self.clear + DT } else { 0. };
             if !clear && self.pass == 2 {
                 self.pass = 0;
@@ -339,6 +414,22 @@ impl Policy {
                 passing: clear && self.pass != 0,
             };
         }
+        if self.pass == 0 && !self.return_pending && config.need_torque == 0 {
+            let gap =
+                cfg.keep_right_time > 0 && self.clear_side(i, r, sides[1], 1, Move::KeepRight);
+            if self.keep_right.update(i, r, config, sides, state, gap) {
+                return Request {
+                    side: 2,
+                    passing: true,
+                };
+            }
+        } else {
+            self.keep_right.reset();
+        }
+        if !cfg.pass {
+            self.reset_candidate();
+            return Request::default();
+        }
         let entering = !r.known() || r.lane <= 2;
         let bus = (entering && restricted == Some(true))
             || (restricted != Some(false) && (now < self.blue_until || (entering && r.bus_zone)));
@@ -347,7 +438,7 @@ impl Policy {
         let allowed = !exit_reserved
             && !bus
             && (!r.known() || r.lane > 1)
-            && self.clear_side(i, r, sides[0], 0, true);
+            && self.clear_side(i, r, sides[0], 0, Move::Overtake);
         if self.pass == 1 {
             if !allowed {
                 self.pass = 0;
@@ -410,7 +501,7 @@ impl Policy {
         }
     }
     /// Recheck active fork requests as well as the advance preparation phase.
-    pub fn atc_clear(&self, i: &Input, side: &SideState, direction: u8) -> bool {
+    pub fn atc_clear(&self, i: &Input, side: &SideState, direction: u8, opening: bool) -> bool {
         let Some(r) = &i.ev4 else { return false };
         let s = usize::from(direction - 1);
         let outer = !r.known()
@@ -420,34 +511,72 @@ impl Policy {
             } else {
                 r.lane.saturating_add(1) >= r.count
             };
+        let previous_crossed = self.started_lane.is_none_or(|(previous, start)| {
+            previous != direction
+                || start > 0
+                    && r.known()
+                    && self.crossing.since >= 0.
+                    && if direction == 1 {
+                        r.lane < start
+                    } else {
+                        r.lane > start
+                    }
+        });
         i.car.can_valid
+            && i.indicator.now >= self.retry_after
+            && previous_crossed
             && i.indicator.navigation_valid
             && i.indicator.assistant_valid
             && !r.prohibited
             && !(outer
                 && i.navigation.atc_type.starts_with("fork")
                 && r.earlier_exit(i.navigation.x_dist_to_turn, direction))
-            && self.clear_side(i, r, side, s, false)
+            && self.clear_side(
+                i,
+                r,
+                side,
+                s,
+                if opening
+                    && r.controlled
+                    && !r.known()
+                    && i.car.lane_line_info_mono_time > 0
+                    && (0.0..0.35)
+                        .contains(&(i.indicator.now - i.car.lane_line_info_mono_time as f64 * 1e-9))
+                {
+                    Move::Opening
+                } else {
+                    Move::Navigation
+                },
+            )
     }
-    fn clear_side(&self, i: &Input, r: &Road, side: &SideState, s: usize, passing: bool) -> bool {
+    fn clear_side(&self, i: &Input, r: &Road, side: &SideState, s: usize, purpose: Move) -> bool {
+        let passing = matches!(purpose, Move::Overtake | Move::KeepRight);
         let now = i.indicator.now;
-        if !side.lane_change_available
-            || !side.lane_available
+        if (!side.lane_change_available && purpose != Move::Opening)
+            || passing && !side.lane_available
             || side.side_object_detected
             || side.bsd_hold_counter > 0
             || i.car.steering_pressed
             || !r.rear_available
             || r.rear_block[s]
-            || r.blind[s]
-            || [i.car.left_blindspot, i.car.right_blindspot][s]
+            || r.legacy_blind[s]
+            || r.vision_blind[s]
+            || (passing || !side.rear.receding) && [i.car.left_blindspot, i.car.right_blindspot][s]
+            || r.oem_blind[s]
             || !r.radar_valid
-            || now < self.rear_until[s]
-            || r.front[s] > 0. && r.front[s] < 15.
+            || !passing && now < self.oem_until[s]
+            || side.rear.far_blocked()
+            || side.rear.ttc_blocked()
+            || passing
+                && ((r.rear[s] > 0. && r.rear[s] < 20.)
+                    || purpose == Move::Overtake && now < self.approach[s].until
+                    || (r.rear[s] >= 24.85 && !side.rear.receded_out))
+            || r.front[s] > 0. && r.front[s] < if passing { 15. } else { 7. }
         {
             return false;
         }
         let line = side.lane_line_info_raw;
-        if !matches!(line, 10 | 15 | 20 | 25 | 30 | 35)
+        if (!matches!(line, 10 | 15 | 20 | 25 | 30 | 35) && purpose != Move::Opening)
             || (!passing && (now < self.solid_until[s] || s == 0 && line / 10 == 3))
         {
             return false;
@@ -498,7 +627,7 @@ impl Policy {
 mod tests {
     use super::*;
 
-    fn scene() -> (Input, Settings, [SideState; 2]) {
+    fn scene() -> (Input, Config, [SideState; 2]) {
         let mut input = Input::default();
         input.indicator.assistant_valid = true;
         input.indicator.navigation_valid = true;
@@ -538,7 +667,14 @@ mod tests {
             cooldown: 10,
             ..Default::default()
         };
-        (input, settings, sides)
+        (
+            input,
+            Config {
+                ev4: settings,
+                ..Default::default()
+            },
+            sides,
+        )
     }
 
     #[test]
@@ -565,6 +701,87 @@ mod tests {
     }
 
     #[test]
+    fn missing_lane_uses_geometry_and_never_confirms_a_second_move() {
+        let (mut i, cfg, mut sides) = scene();
+        i.navigation.atc_type = "fork right prepare".into();
+        i.navigation.x_dist_to_turn = 800.;
+        i.ev4.as_mut().unwrap().count = 0;
+        sides[1].lane_change_available_geom = true;
+        let mut policy = Policy::default();
+        let request = policy.update(&i, &cfg, [&sides[0], &sides[1]], State::Off, false, false);
+        assert_eq!(request.side, 2);
+        assert!(policy.atc_clear(&i, &sides[1], 2, false));
+        policy.admitted(request, &i);
+        policy.crossing.since = 1.;
+        assert!(!policy.atc_clear(&i, &sides[1], 2, false));
+        sides[1].lane_change_available_geom = false;
+        assert_eq!(
+            policy
+                .update(&i, &cfg, [&sides[0], &sides[1]], State::Off, false, false)
+                .side,
+            0
+        );
+    }
+
+    #[test]
+    fn a_merge_needs_clearance_and_never_arms_with_torque_required() {
+        let (mut i, mut cfg, mut sides) = scene();
+        let mut policy = Policy::default();
+        cfg.ev4.junction_assist = true;
+        cfg.ev4.pass = false;
+        i.ev4.as_mut().unwrap().merge_from_left = true;
+        i.ev4.as_mut().unwrap().junction_distance = 40.;
+        sides[1].lane_change_available_geom = false;
+        let step = |policy: &mut Policy, i: &mut Input, cfg: &Config| {
+            i.indicator.now += DT;
+            policy
+                .update(i, cfg, [&sides[0], &sides[1]], State::Off, false, false)
+                .side
+        };
+        cfg.need_torque = 1;
+        for _ in 0..30 {
+            assert_eq!(step(&mut policy, &mut i, &cfg), 0);
+        }
+        cfg.need_torque = 0;
+        i.car.left_blindspot = true;
+        for _ in 0..30 {
+            assert_eq!(step(&mut policy, &mut i, &cfg), 0);
+        }
+        i.car.left_blindspot = false;
+        for _ in 0..15 {
+            assert_eq!(step(&mut policy, &mut i, &cfg), 0);
+        }
+        assert_eq!(step(&mut policy, &mut i, &cfg), 1);
+    }
+
+    #[test]
+    fn keep_right_requires_dwell_and_continuous_clearance() {
+        let (mut i, mut cfg, sides) = scene();
+        cfg.ev4.pass = false;
+        cfg.ev4.keep_right_time = 1;
+        i.ev4.as_mut().unwrap().lane = 1;
+        let mut policy = Policy::default();
+        let step = |policy: &mut Policy, i: &mut Input| {
+            i.indicator.now += DT;
+            policy
+                .update(i, &cfg, [&sides[0], &sides[1]], State::Off, false, false)
+                .side
+        };
+        for _ in 0..60 {
+            assert_eq!(step(&mut policy, &mut i), 0);
+        }
+        i.ev4.as_mut().unwrap().rear[1] = 12.;
+        assert_eq!(step(&mut policy, &mut i), 0);
+        i.ev4.as_mut().unwrap().rear[1] = 0.;
+        for _ in 0..59 {
+            assert_eq!(step(&mut policy, &mut i), 0);
+        }
+        assert!((0..3).any(|_| step(&mut policy, &mut i) == 2));
+        i.ev4.as_mut().unwrap().rear_block[1] = true;
+        assert_eq!(step(&mut policy, &mut i), 0);
+    }
+
+    #[test]
     fn an_earlier_same_side_fork_blocks_only_the_outer_lane_move() {
         let (mut input, cfg, sides) = scene();
         input.navigation.atc_type = "fork right prepare".into();
@@ -581,8 +798,14 @@ mod tests {
             .to_vec();
         let mut policy = Policy::default();
         let request = |p: &mut Policy, i: &Input| {
-            p.update(i, &cfg, [&sides[0], &sides[1]], State::Off, false, false)
-                .side
+            let dir = p
+                .update(i, &cfg, [&sides[0], &sides[1]], State::Off, false, false)
+                .side;
+            if dir != 0 && p.atc_clear(i, &sides[(dir - 1) as usize], dir, false) {
+                dir
+            } else {
+                0
+            }
         };
         assert_eq!(request(&mut policy, &input), 0);
         input.ev4.as_mut().unwrap().lane = 2;

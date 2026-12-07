@@ -301,6 +301,12 @@ impl TurnPulse {
 }
 
 impl DesireHelper {
+    pub fn ev4_prepare_direction(&self) -> u8 {
+        self.ev4.prepare_direction
+    }
+    pub fn ev4_lane_position(&self) -> (u8, u8, u8) {
+        self.ev4.lane_position()
+    }
     /// The desire fed to the driving model: `desire`, except one dark frame
     /// that re-arms a held turn the model forgot (`TurnPulse`). Publications
     /// (modelV2.meta.desire, lamps) keep using `desire`.
@@ -741,6 +747,7 @@ impl DesireHelper {
         driver: u8,
         remote: Option<&str>,
         ev4: crate::ev4::Request,
+        ev4_missing_highway_lane: bool,
     ) -> (u8, bool) {
         let kind = navigation.atc_type.as_str();
         let tesla = self.tesla.enabled;
@@ -807,9 +814,10 @@ impl DesireHelper {
         } else if matches!(kind, "fork left" | "fork right" | "atc left" | "atc right") {
             // TMAP says this lane already keeps to the route (both lanes of an
             // overpass go straight, a right turn allowed from lanes 3-4): stay.
-            if navigation.in_route_lane() {
+            if !ev4_missing_highway_lane && navigation.in_route_lane() {
                 self.atc_active = 0;
-            } else if matches!(kind, "atc left" | "atc right")
+            } else if !ev4_missing_highway_lane
+                && matches!(kind, "atc left" | "atc right")
                 && navigation.x_dist_to_turn > LAST_LANE_WAIT_M
                 && no_lane_yet(if kind == "atc left" {
                     &self.left
@@ -887,6 +895,16 @@ impl DesireHelper {
                 (input.car.right_lane_line, input.car.right_blindspot)
             };
             side.update_line(line);
+            if let Some(r) = input.ev4.as_ref().filter(|_| self.ev4_enabled) {
+                let front = r.front[index];
+                side.rear.update(
+                    input.car.v_ego,
+                    r.rear[index],
+                    r.rear_lateral[index],
+                    r.vision_blind[index] || front > 0. && front < 7.,
+                    self.config.bsd < 0,
+                );
+            }
             side.update_obstacles(
                 input.car.v_ego,
                 &input.leads[index],
@@ -916,6 +934,11 @@ impl DesireHelper {
         self.frame = self.frame.wrapping_add(1);
         if self.frame.is_multiple_of(100) || self.ev4_enabled && self.frame == 1 {
             self.config = config();
+            // The reference first enables navigation preparation on its 100th model frame.
+            if self.ev4_enabled && self.frame == 1 {
+                self.config.ev4.pre_lane = false;
+                self.config.ev4.stock_pre_lane = false;
+            }
         }
         self.update_indicators(input);
         self.carrot_lane_change_count = self.carrot_lane_change_count.saturating_sub(1);
@@ -1054,7 +1077,9 @@ impl DesireHelper {
             let side_state =
                 |side: &SideState, blindspot: bool| crate::indicator::assistant::SideState {
                     available: side.lane_change_available && side.lane_change_available_geom,
-                    blindspot: blindspot || side.bsd_hold_counter != 0 || side.side_object_detected,
+                    blindspot: (blindspot && !side.rear.receding)
+                        || side.bsd_hold_counter != 0
+                        || side.side_object_detected,
                 };
             let state = crate::indicator::assistant::State {
                 valid: input.indicator.assistant_valid
@@ -1115,7 +1140,7 @@ impl DesireHelper {
                     && input.navigation.command_index != self.carrot_cmd_index_last);
             self.ev4.update(
                 input,
-                &self.config.ev4,
+                &self.config,
                 [&self.left, &self.right],
                 self.lane_change_state,
                 busy,
@@ -1124,8 +1149,17 @@ impl DesireHelper {
         } else {
             Default::default()
         };
-        let (atc, atc_enabled) =
-            self.atc_blinker(&input.navigation, driver, remote.as_deref(), ev4);
+        let (atc, atc_enabled) = self.atc_blinker(
+            &input.navigation,
+            driver,
+            remote.as_deref(),
+            ev4,
+            self.ev4_enabled
+                && input
+                    .ev4
+                    .as_ref()
+                    .is_some_and(|road| road.controlled && !road.known()),
+        );
         let ev4_automatic = ev4.side != 0 && atc_enabled && !driver_enabled && atc == ev4.side;
 
         if assistant_direction.is_some() {
@@ -1386,7 +1420,9 @@ impl DesireHelper {
                             let bsd_active = side.bsd_hold_counter > 0 && self.config.bsd >= 0;
                             let clear = (side.lane_available || side.edge_available)
                                 && !side.side_object_detected
-                                && !bsd_active;
+                                && !bsd_active
+                                && !side.rear.far_blocked()
+                                && !side.rear.ttc_blocked();
                             let line_release = ((atc_requested && driver_enabled)
                                 || ((atc_only || ev4_automatic) && auto_trigger))
                                 && clear;
@@ -1417,6 +1453,8 @@ impl DesireHelper {
                                             || (torque && !(bsd_active && self.config.bsd == 1))
                                     } else if bsd_active {
                                         torque && self.config.bsd != 1
+                                    } else if side.rear.far_blocked() || side.rear.ttc_blocked() {
+                                        torque
                                     } else if self.config.need_torque > 0
                                         || (self.next_lane_change && !atc_auto)
                                     {
@@ -1443,8 +1481,19 @@ impl DesireHelper {
                                     && signal_ready
                                     && (!below_speed
                                         || pocket_start_allowed(car.v_ego, side, pocket_blindspot));
-                                if can_start && self.ev4_enabled && atc_only && !torque {
-                                    can_start = self.ev4.atc_clear(input, side, blinker);
+                                if can_start
+                                    && self.ev4_enabled
+                                    && (atc_only || ev4_automatic && !ev4.passing)
+                                    && !torque
+                                {
+                                    let opening = atc_only
+                                        && !ev4_automatic
+                                        && self.auto_lane_change_enable
+                                        && auto_trigger
+                                        && line_release
+                                        && side.edge_available
+                                        && (side.lane_appeared || side.lane_available_trigger);
+                                    can_start = self.ev4.atc_clear(input, side, blinker, opening);
                                 }
                                 if can_start
                                     && assistant_direction.is_some()
@@ -1514,7 +1563,18 @@ impl DesireHelper {
                             } else {
                                 car.steering_torque < 0.0
                             };
-                        if target_bsd && since < 0.0 && self.config.bsd >= 0 && !pushing {
+                        let receding_rear = self.ev4_enabled
+                            && if self.lane_change_direction == 1 {
+                                self.left.rear.receding
+                            } else {
+                                self.right.rear.receding
+                            };
+                        if target_bsd
+                            && !receding_rear
+                            && since < 0.0
+                            && self.config.bsd >= 0
+                            && !pushing
+                        {
                             self.lane_change_state = State::PreLaneChange;
                             self.lane_change_ll_prob = 1.0;
                         }
@@ -1550,6 +1610,9 @@ impl DesireHelper {
                         }
                         self.lane_change_ll_prob = minimum(self.lane_change_ll_prob + DT, 1.0);
                         if self.lane_change_ll_prob > 0.99 {
+                            if self.ev4_enabled {
+                                self.ev4.crossed_lane(self.lane_change_direction);
+                            }
                             self.lane_change_direction = 0;
                             if enabled {
                                 self.lane_change_state = State::PreLaneChange;
@@ -1921,7 +1984,7 @@ mod atc_last_lane_tests {
             ..Navigation::default()
         };
         helper
-            .atc_blinker(&navigation, 0, None, Default::default())
+            .atc_blinker(&navigation, 0, None, Default::default(), false)
             .0
     }
 
@@ -1945,7 +2008,7 @@ mod atc_last_lane_tests {
         };
         assert_eq!(
             helper
-                .atc_blinker(&navigation, 0, None, Default::default())
+                .atc_blinker(&navigation, 0, None, Default::default(), false)
                 .0,
             0
         );
@@ -1985,7 +2048,7 @@ mod lane_command_tests {
                 argument: argument.into(),
                 ..Navigation::default()
             };
-            let (blinker, _) = helper.atc_blinker(&navigation, 0, None, Default::default());
+            let (blinker, _) = helper.atc_blinker(&navigation, 0, None, Default::default(), false);
             assert_eq!(blinker, expected, "{argument:?}");
             assert_eq!(helper.carrot_cmd_index_last, 7, "{argument:?} is consumed");
         }

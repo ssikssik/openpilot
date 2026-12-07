@@ -11,6 +11,7 @@ mod turn;
 
 #[derive(Default)]
 pub(in crate::brands::hyundai) struct Guidance {
+    road_horizon: Vec<(f64, u8)>,
     previous_sign: u8,
     roundabout_frames: u16,
     tunnel_notice: u16,
@@ -22,6 +23,48 @@ pub(in crate::brands::hyundai) struct Guidance {
 }
 
 impl Guidance {
+    // ADASIS broadcasts upcoming road classes before the vehicle reaches them.
+    pub(super) fn road_segment(
+        &mut self,
+        traveled: f64,
+        segment: &super::profile::Segment,
+        path_changed: bool,
+    ) {
+        if path_changed || segment.route == 2 {
+            self.road_horizon.clear();
+        }
+        if segment.road == 7 {
+            return;
+        }
+        if segment.route == 2 {
+            self.road_horizon.push((traveled, segment.road));
+            return;
+        }
+        if segment.offset == 8191 {
+            return;
+        }
+        self.road_class(traveled);
+        let start = traveled + f64::from(segment.offset);
+        self.road_horizon
+            .retain(|&(d, _)| (d - start).abs() >= 15. || d <= traveled && d < start);
+        self.road_horizon.push((start, segment.road));
+        self.road_horizon.sort_by(|a, b| a.0.total_cmp(&b.0));
+        self.road_horizon.truncate(32);
+    }
+
+    pub(in crate::brands::hyundai) fn road_class(&mut self, traveled: f64) -> Option<u8> {
+        let behind = self
+            .road_horizon
+            .partition_point(|&(start, _)| start <= traveled);
+        if behind == 0 {
+            return None;
+        }
+        if behind > 1 {
+            self.road_horizon.drain(..behind - 1);
+        }
+        Some(self.road_horizon[0].1)
+    }
+
     pub(in crate::brands::hyundai) fn update(
         &mut self,
         inputs: &Inputs,
@@ -114,4 +157,32 @@ fn drive_power(inputs: &Inputs, now: u64) -> Result<Option<f64>, Error> {
         return Ok(None);
     }
     Ok(Some(total * std::f64::consts::TAU / 60_000.))
+}
+
+#[cfg(test)]
+mod road_tests {
+    use super::{super::profile::Segment, Guidance};
+
+    #[test]
+    fn a_future_motorway_does_not_change_the_current_road_class() {
+        let mut nav = Guidance::default();
+        let mut segment = Segment {
+            road: 4,
+            route: 1,
+            path: 1,
+            offset: 0,
+        };
+        nav.road_segment(10., &segment, false);
+        segment.road = 1;
+        segment.offset = 100;
+        nav.road_segment(10., &segment, false);
+        assert_eq!(nav.road_class(109.), Some(4));
+        assert_eq!(nav.road_class(110.), Some(1));
+        segment.offset = 8191;
+        nav.road_segment(111., &segment, true);
+        assert_eq!(nav.road_class(111.), None);
+        segment.route = 2;
+        nav.road_segment(112., &segment, false);
+        assert_eq!(nav.road_class(112.), Some(1));
+    }
 }

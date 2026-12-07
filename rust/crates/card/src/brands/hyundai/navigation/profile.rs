@@ -73,6 +73,7 @@ impl Profile {
 }
 
 pub struct Segment {
+    pub offset: u16,
     pub route: u8,
     pub path: u8,
     pub road: u8,
@@ -91,6 +92,7 @@ impl Segment {
             raw = raw.wrapping_add(byte << (index * 8));
         }
         Ok(Self {
+            offset: (raw & 0x1fff) as u16,
             route: u8::try_from((raw >> 22) & 3).map_err(|_| Error::Numeric)?,
             path: u8::try_from((raw >> 13) & 63).map_err(|_| Error::Numeric)?,
             road: u8::try_from((raw >> 24) & 7).map_err(|_| Error::Numeric)?,
@@ -152,6 +154,11 @@ impl Navigation {
                 } else {
                     None
                 };
+                if self.ev4 {
+                    let path_changed = previous.1.zip(self.route_path).is_some_and(|(a, b)| a != b);
+                    self.ev4_guidance
+                        .road_segment(self.total_distance, &segment, path_changed);
+                }
                 if segment.road != 7 {
                     self.road_class = segment.road;
                 }

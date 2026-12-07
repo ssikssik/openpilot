@@ -52,6 +52,7 @@ pub struct SideState {
     pub lane_appeared: bool,
     pub object_detected_count: i64,
     pub side_object_detected: bool,
+    pub rear: crate::ev4::rear::Rear,
     pub bsd_hold_counter: u32,
     pub bsd_detected_now: bool,
     pub bsd_receding_track_id: i64,
@@ -91,6 +92,7 @@ impl SideState {
             lane_appeared: false,
             object_detected_count: 0,
             side_object_detected: false,
+            rear: Default::default(),
             bsd_hold_counter: 0,
             bsd_detected_now: false,
             bsd_receding_track_id: -1,
@@ -200,7 +202,9 @@ impl SideState {
         // Python int(-0.3 / 0.05) is -5 because the quotient rounds above -6.
         self.side_object_detected = self.object_detected_count > -5;
         self.bsd_detected_now = blindspot;
-        if blindspot && !ignore_bsd {
+        if self.rear.receding && !ignore_bsd {
+            self.bsd_hold_counter = 0;
+        } else if blindspot && !ignore_bsd {
             self.bsd_hold_counter = 40;
             self.reset_receding();
         } else if !ignore_bsd {
@@ -273,8 +277,10 @@ impl SideState {
         self.lane_change_available_geom =
             (self.lane_available || self.edge_available) && line_allowed;
         let blindspot = self.bsd_hold_counter > 0 && !ignore_bsd;
-        self.lane_change_available =
-            self.lane_change_available_geom && !self.side_object_detected && !blindspot;
+        self.lane_change_available = self.lane_change_available_geom
+            && !self.side_object_detected
+            && !blindspot
+            && !(self.rear.far_blocked() || self.rear.ttc_blocked());
         self.lane_change_available_released =
             self.lane_change_available && !self.lane_change_available_last;
     }

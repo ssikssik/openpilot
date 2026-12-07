@@ -33,6 +33,7 @@ pub(super) fn road(
     } else {
         None
     };
+    let mut radar_lane_extent = [0.0_f64; 2];
     let mut tracks = [Vec::new(), Vec::new()];
     for (side, lists, single) in [
         (
@@ -47,7 +48,13 @@ pub(super) fn road(
         ),
     ] {
         for list in lists {
-            tracks[side].extend(list.iter().filter(|v| v.get_status()).map(track));
+            for obj in list.iter().filter(|v| v.get_status()).map(track) {
+                let lateral = if side == 0 { obj.y } else { -obj.y };
+                if (-60.0..=120.0).contains(&obj.distance) && (1.8..=14.0).contains(&lateral) {
+                    radar_lane_extent[side] = radar_lane_extent[side].max(lateral);
+                }
+                tracks[side].push(obj);
+            }
         }
         if single.get_status() {
             tracks[side].push(track(single));
@@ -97,6 +104,8 @@ pub(super) fn road(
         prohibited: c.get_navi_tunnel() || c.get_navi_roundabout(),
         junction: c.get_vehicle_navi_frw_info() > 0
             || (matches!(j.0, 1 | 2) && (0.0..=500.).contains(&j.1)),
+        merge_from_left: c.get_vehicle_navi_junction_type() == 2
+            && c.get_vehicle_navi_junction_side() == 1,
         junction_side: c.get_vehicle_navi_junction_side(),
         junction_distance: c.get_vehicle_navi_junction_distance().into(),
         is_exit: c.get_vehicle_navi_junction_type() == 1,
@@ -117,9 +126,13 @@ pub(super) fn road(
         lane: c.get_vehicle_navi_current_lane(),
         count: c.get_vehicle_navi_lane_count(),
         stock: n.get_vehicle_navi_atc_active(),
-        blind: [
-            c.get_left_blindspot_oem() || c.get_left_blindspot_onnx(),
-            c.get_right_blindspot_oem() || c.get_right_blindspot_onnx(),
+        radar_lane_extent,
+        legacy_blind: [false; 2],
+        vision_blind: [c.get_left_blindspot_onnx(), c.get_right_blindspot_onnx()],
+        oem_blind: [c.get_left_blindspot_oem(), c.get_right_blindspot_oem()],
+        rear_lateral: [
+            c.get_left_rear_lat_dist().into(),
+            c.get_right_rear_lat_dist().into(),
         ],
         rear_available: c.get_tbt_rear_inputs_available(),
         rear_block: [c.get_left_blindspot_oem(), c.get_tbt_right_rear_blocked()],

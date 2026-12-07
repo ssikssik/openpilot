@@ -187,7 +187,10 @@ pub fn update(
         let controlled_segment = recent(input.position_timestamp, 1_000_000_000)
             && recent(state.navigation.segment_timestamp, 2_000_000_000)
             && state.navigation.route_state <= 1
-            && matches!(state.navigation.road_class, 1 | 2);
+            && matches!(
+                state.navigation.ev4_guidance.road_class(odometer),
+                Some(1 | 2)
+            );
         state.navigation.ev4_guidance.update(
             &state.inputs,
             &input,

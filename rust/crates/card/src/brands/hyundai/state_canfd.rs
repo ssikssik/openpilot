@@ -215,6 +215,8 @@ pub fn update(state: &mut State, mut ret: car_state::Builder<'_>, now: u64) -> R
         }
         ret.set_left_blindspot(left);
         ret.set_right_blindspot(right);
+        let rear_blocked = ret.reborrow_as_reader().get_tbt_right_rear_blocked() || right;
+        ret.set_tbt_right_rear_blocked(rear_blocked);
         ret.set_left_blindspot_oem(left);
         ret.set_right_blindspot_oem(right);
     }

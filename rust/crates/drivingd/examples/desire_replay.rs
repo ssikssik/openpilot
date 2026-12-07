@@ -268,7 +268,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }
                     writeln!(
                         out,
-                        "{{\"t\":{},\"v\":{:.2},\"atc\":{:?},\"td\":{},\"rec_lcs\":{},\"rec_dir\":{},\"lcs\":{},\"dir\":{},\"desire\":{},\"signal\":{},\"hold\":{},\"mask\":{},\"avl\":{},\"avr\":{},\"dl\":{:.2},\"dr\":{:.2},\"rla\":{},\"rea\":{},\"rex\":{},\"aa\":{},\"lla\":{},\"lea\":{},\"lex\":{},\"drv\":{},\"pr\":{},\"tq\":{:.2}}}",
+                        "{{\"t\":{},\"v\":{:.2},\"atc\":{:?},\"td\":{},\"rec_lcs\":{},\"rec_dir\":{},\"lcs\":{},\"dir\":{},\"desire\":{},\"signal\":{},\"hold\":{},\"mask\":{},\"avl\":{},\"avr\":{},\"dl\":{:.2},\"dr\":{:.2},\"rla\":{},\"rea\":{},\"rex\":{},\"aa\":{},\"lla\":{},\"lea\":{},\"lex\":{},\"drv\":{},\"pr\":{},\"tq\":{:.2},\"prepareDir\":{},\"pos\":{},\"total\":{},\"confidencePct\":{},\"recedeL\":{},\"recedeR\":{},\"farL\":{},\"farR\":{},\"ttcL\":{},\"ttcR\":{},\"farOutL\":{},\"farOutR\":{}}}",
                         event.get_log_mono_time(),
                         input.car.v_ego,
                         input.navigation.atc_type,
@@ -293,6 +293,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         u8::from(driver_lamp),
                         u8::from(pressed),
                         torque,
+                        helper.ev4_prepare_direction(), helper.ev4_lane_position().0,helper.ev4_lane_position().1,helper.ev4_lane_position().2,
+                        helper.left.rear.receding, helper.right.rear.receding,
+                        helper.left.rear.far_blocked(), helper.right.rear.far_blocked(),
+                        helper.left.rear.ttc_blocked(), helper.right.rear.ttc_blocked(),
+                        helper.left.rear.receded_out, helper.right.rear.receded_out,
                     )?;
                 }
                 _ => {}

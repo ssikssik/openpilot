@@ -76,6 +76,7 @@ pub fn desire_config(params: &Params, ev4: bool) -> Result<Config, Error> {
                     && integer(params, "CanfdBlinkerKickModelMode")? != 1,
                 pre_lane: params.get_bool("AtcPreLaneChange")?,
                 separate: params.get_bool("VehicleNaviAtcSeparateSettings")?,
+                keep_right_time: integer(params, "KeepRightLaneTime")?.clamp(0, 120),
                 stock_pre_lane: params.get_bool("VehicleNaviAtcPreLaneChange")?,
                 return_after_pass: params.get_bool("AutoOvertakeReturnEnabled")?,
                 pass: params.get_bool("AutoOvertakeEnabled")?,
