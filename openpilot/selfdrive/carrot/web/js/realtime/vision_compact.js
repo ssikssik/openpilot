@@ -127,6 +127,11 @@ window.CarrotVisionCompact = (() => {
       ["xPosLon", "f32"], ["xPosAngle", "f32"], ["xPosSpeed", "f32"],
       ["trafficState", "i32"], ["nGoPosDist", "i32"], ["nGoPosTime", "i32"],
       ["szSdiDescr", "text"], ["naviPaths", "text"], ["desiredSource", "text"],
+      ["vehicleNaviActive", "bool"], ["vehicleNaviSpeed", "i32"], ["vehicleNaviSectionActive", "bool"],
+      ["vehicleNaviAvailable", "bool"],
+      ["vehicleNaviCurveCurrentSpeed", "f32"], ["vehicleNaviCurveIsRamp", "bool"],
+      ["vehicleNaviJunctionType", "u8"], ["vehicleNaviJunctionSide", "u8"],
+      ["vehicleNaviJunctionDistance", "i32"],
     ]]],
     [6, ["selfdriveState", [
       ["enabled", "bool"], ["personality", "u8"], ["alertStatus", "u8"],

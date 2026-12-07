@@ -12,6 +12,32 @@ import pytest
 MODEL_RENDERER_PATH = Path(__file__).parents[1] / "onroad" / "model_renderer.py"
 
 
+@pytest.mark.parametrize('half_width', [.025, .05])
+def test_batched_dash_projection_preserves_clipping_and_gaps(model_renderer_module, half_width):
+  module = model_renderer_module
+  renderer = object.__new__(module.ModelRenderer)
+  renderer._clip_region = module.rl.Rectangle(0., 0., 2160., 1080.)
+  rng = np.random.default_rng(5)
+  for _ in range(25):
+    renderer._car_space_transform = np.array([[1080., -950., 0.], [540., 0., 950.], [1., 0., 0.]], dtype=np.float32)
+    line = np.column_stack((np.linspace(-2., 100., 33), rng.normal(0, 3, 33), rng.normal(0, 1, 33))).astype(np.float32)
+    segments = module.lane_dash_segments(line, 95.)
+    expected = [renderer._map_line_to_polygon(s, half_width, 0., len(s) - 1, float(s[-1, 0])) for s in segments]
+    expected = [p for p in expected if p.size]
+    actual = module.project_lane_segments(segments, half_width, renderer._car_space_transform, renderer._clip_region)
+    assert len(actual) == len(expected)
+    for got, want in zip(actual, expected, strict=True):
+      np.testing.assert_allclose(got, want, atol=.001, rtol=1e-6)
+
+
+def test_batch_projection_handles_empty_and_fully_clipped_dashes(model_renderer_module):
+  module = model_renderer_module
+  clip = module.rl.Rectangle(0., 0., 10., 10.)
+  assert module.project_lane_segments([], .05, np.eye(3), clip) == []
+  line = np.array([[0., 0., 0.], [5., 0., 0.]], dtype=np.float32)
+  assert module.project_lane_segments([line], .05, np.eye(3), clip) == []
+
+
 @pytest.fixture
 def model_renderer_module(monkeypatch):
   @dataclass(frozen=True)
@@ -183,6 +209,61 @@ def test_lane_draw_skips_zero_alpha_projection(model_renderer_module, monkeypatc
   assert draws == []
 
 
+def test_lane_dash_segments_are_anchored_and_truncated(model_renderer_module):
+  module = model_renderer_module
+  line = np.array(
+    [[0.0, 0.0, 0.0], [5.0, 0.5, 0.0], [10.0, 1.0, 0.0], [20.0, 2.0, 0.0]],
+    dtype=np.float32,
+  )
+
+  segments = module.lane_dash_segments(line, 12.0)
+
+  assert len(segments) == 2
+  np.testing.assert_allclose(segments[0][[0, -1], 0], [0.0, module.LANE_DASH_LENGTH_M])
+  np.testing.assert_allclose(segments[1][[0, -1], 0], [9.4, 12.0])
+  np.testing.assert_allclose(segments[1][[0, -1], 1], [0.94, 1.2])
+  assert all(np.all(np.diff(segment[:, 0]) > 0) for segment in segments)
+
+
+def test_negative_lane_type_keeps_model_geometry_visible(model_renderer_module, monkeypatch):
+  module = model_renderer_module
+  renderer = object.__new__(module.ModelRenderer)
+  renderer._carrot_show_lane_info = 1
+  renderer._lane_line_probs = np.ones(4, dtype=np.float32)
+  renderer._road_edge_stds = np.zeros(2, dtype=np.float32)
+  renderer._lane_lines = [
+    module.ModelPoints(raw_points=np.array([[0.0, i, 0.0], [20.0, i, 0.0]], dtype=np.float32))
+    for i in range(4)
+  ]
+  renderer._road_edges = [module.ModelPoints(), module.ModelPoints()]
+  renderer._rect = module.rl.Rectangle(0.0, 0.0, 2160.0, 1080.0)
+  renderer._get_path_length_idx = lambda *_args: 1
+
+  projected = []
+
+  def project(line, *_args):
+    projected.append(line)
+    return np.array([[0.0, 1.0], [0.0, 0.0], [1.0, 0.0], [1.0, 1.0]], dtype=np.float32)
+
+  renderer._map_line_to_polygon = project
+  renderer._draw_polygon_outline_carrot = lambda *_args: None
+  draws = []
+  monkeypatch.setattr(module, "draw_polygon_solid", lambda *args: draws.append(args))
+
+  class LaneSubMaster:
+    valid = {"modelV2": True, "carState": True}
+
+    def __getitem__(self, key):
+      assert key == "carState"
+      return SimpleNamespace(leftLaneLine=-1, rightLaneLine=-1)
+
+  renderer._draw_lane_lines_carrot(LaneSubMaster())
+
+  assert len(projected) == 4
+  assert all(actual is expected.raw_points for actual, expected in zip(projected, renderer._lane_lines, strict=True))
+  assert len(draws) == 4
+
+
 def test_mode9_complex_path_preserves_segment_fill_outline_order(model_renderer_module, monkeypatch):
   module = model_renderer_module
   renderer = object.__new__(module.ModelRenderer)
@@ -315,7 +396,12 @@ def test_blind_spot_segment_vectorization_preserves_fill_outline_order(model_ren
     assert outline[3] == 2.0
 
 
-def test_blind_spot_invalid_input_skips_draw(model_renderer_module):
+@pytest.mark.parametrize('invalid_service, expected_draws', [
+  ('radarState', ['left', 'left']),  # OEM blind-spot warnings do not depend on radarState.
+  ('carState', ['left']),
+  ('modelV2', ['left']),
+])
+def test_blind_spot_invalid_service_keeps_only_valid_oem_input(model_renderer_module, invalid_service, expected_draws):
   module = model_renderer_module
   renderer = object.__new__(module.ModelRenderer)
   renderer._carrot_lane_barrier_vertices = [np.ones((4, 2), dtype=np.float32), np.ones((4, 2), dtype=np.float32)]
@@ -343,6 +429,6 @@ def test_blind_spot_invalid_input_skips_draw(model_renderer_module):
   renderer._draw_blind_spot_carrot(sm)
   assert draws == ["left"]
 
-  sm.valid["radarState"] = False
+  sm.valid[invalid_service] = False
   renderer._draw_blind_spot_carrot(sm)
-  assert draws == ["left"]
+  assert draws == expected_draws
