@@ -83,6 +83,10 @@ pub struct Road {
     pub vision: Vec<[f64; 3]>,
 }
 
+fn fresh_line(i: &Input) -> bool {
+    i.car.lane_line_info_mono_time > 0
+        && (0.0..0.35).contains(&(i.indicator.now - i.car.lane_line_info_mono_time as f64 * 1e-9))
+}
 fn no_blind_warning(flags: &[bool; 2]) -> bool {
     *flags == [false; 2]
 }
@@ -177,11 +181,16 @@ pub struct Policy {
     remaining: f64,
     closest: f64,
     retry_after: f64,
+    prepare_side: u8,
+    last_busy: f64,
+    dashed_frames: [u8; 2],
+    city_dashed_since: [Option<f64>; 2],
 }
 #[derive(PartialEq, Eq)]
 enum Move {
     Navigation,
     Opening,
+    Dashed,
     Overtake,
     KeepRight,
 }
@@ -215,14 +224,60 @@ impl Policy {
     pub fn crossed_lane(&mut self, direction: u8) {
         self.position.completed(direction);
     }
+    fn previous_crossed(&self, r: &Road, direction: u8) -> bool {
+        self.started_lane.is_none_or(|(previous, start)| {
+            previous != direction
+                || start > 0
+                    && r.known()
+                    && self.crossing.since >= 0.
+                    && if direction == 1 {
+                        r.lane < start
+                    } else {
+                        r.lane > start
+                    }
+        })
+    }
+    pub fn prepare_requested(
+        &self,
+        i: &Input,
+        side: &SideState,
+        direction: u8,
+        fresh_request: bool,
+    ) -> bool {
+        let Some(r) = &i.ev4 else { return false };
+        let retry = r.known()
+            && r.lane != if direction == 1 { 1 } else { r.count }
+            && self.previous_crossed(r, direction)
+            && i.indicator.now - self.last_busy >= 3.0
+            && i.indicator.now >= self.retry_after
+            && i.indicator.now >= self.oem_until[usize::from(direction - 1)]
+            && fresh_line(i)
+            && side.lane_change_available
+            && (matches!(side.lane_line_info_raw, 10 | 15 | 20 | 25)
+                || direction == 2 && side.lane_line_info_raw == 35);
+        fresh_request && self.prepare_side != direction || retry
+    }
+    pub fn preparing(&mut self, i: &Input, direction: u8) {
+        if self.prepare_side != direction {
+            self.started_lane = None;
+        }
+        self.prepare_side = direction;
+        self.remaining = i.navigation.x_dist_to_turn;
+        self.closest = self.remaining;
+    }
+    pub fn note_busy(&mut self, now: f64) {
+        self.last_busy = now;
+    }
+    pub fn dashed_ready(&self, direction: u8) -> bool {
+        matches!(direction, 1 | 2) && self.dashed_frames[usize::from(direction - 1)] > 4
+    }
     pub fn admitted(&mut self, request: Request, i: &Input) {
         if !request.passing {
+            self.preparing(i, request.side);
             if let Some(r) = &i.ev4 {
                 self.started_lane = Some((request.side, if r.known() { r.lane } else { 0 }));
             }
             self.crossing = LaneCrossing::default();
-            self.remaining = i.navigation.x_dist_to_turn;
-            self.closest = self.remaining;
         }
     }
     pub fn finished(&mut self, completed: bool, cfg: &Settings) {
@@ -238,9 +293,11 @@ impl Policy {
             self.cooldown = f64::from(cfg.cooldown);
         }
     }
-    pub fn driver_cancel(&mut self, now: f64) {
+    pub fn driver_cancel(&mut self, now: f64, preparing: bool) {
         self.cancel();
-        self.retry_after = now + 10.;
+        if preparing {
+            self.retry_after = now + 10.;
+        }
     }
     pub fn update(
         &mut self,
@@ -259,10 +316,10 @@ impl Policy {
         let d = i.navigation.x_dist_to_turn;
         self.cooldown = (self.cooldown - DT).max(0.);
         self.keep_right.tick();
-        if self
+        let continuous = self
             .last_now
-            .is_some_and(|t| !(0. ..=0.15).contains(&(now - t)))
-        {
+            .is_some_and(|t| (0.0..=0.15).contains(&(now - t)));
+        if self.last_now.is_some() && !continuous {
             self.cancel();
         }
         self.last_now = Some(now);
@@ -298,6 +355,54 @@ impl Policy {
         } else {
             cfg.pre_lane
         };
+        for s in 0..2 {
+            self.city_dashed_since[s] = if fresh_line(i) && matches!(lines[s], 10 | 15) {
+                Some(
+                    self.city_dashed_since[s]
+                        .filter(|_| continuous)
+                        .unwrap_or(now),
+                )
+            } else {
+                None
+            };
+            let active = if s == 0 {
+                pre && r.controlled && matches!(kind, "atc left" | "fork left")
+            } else {
+                matches!(kind, "atc right" | "fork right")
+            };
+            let line_ok = matches!(lines[s], 10 | 15)
+                || r.controlled && matches!(lines[s], 20 | 25)
+                || s == 1 && matches!(lines[s], 30 | 35);
+            self.dashed_frames[s] = if active
+                && state == State::PreLaneChange
+                && !busy
+                && config.need_torque == 0
+                && i.lateral_active
+                && i.car.can_valid
+                && i.indicator.assistant_valid
+                && i.indicator.navigation_valid
+                && !r.prohibited
+                && i.car.drive
+                && !i.car.vehicle_sensors_invalid
+                && !i.car.trailer_connected
+                && !i.car.cruise_cancel_state
+                && !i.car.steer_fault_temporary
+                && !i.car.steer_fault_permanent
+                && i.car.v_ego >= MIN_SPEED
+                && fresh_line(i)
+                && line_ok
+                && ![i.car.left_blindspot, i.car.right_blindspot][s]
+                && self.clear_side(i, r, sides[s], s, Move::Dashed)
+            {
+                if continuous {
+                    self.dashed_frames[s].saturating_add(1)
+                } else {
+                    1
+                }
+            } else {
+                0
+            };
+        }
         let known = i.car.can_valid && r.known();
         let (lane, count) = if known {
             (r.lane, r.count)
@@ -324,14 +429,18 @@ impl Policy {
                 side.lane_exist_count.counter > 0 || side.lane_change_available_geom
             });
         self.prepare_direction = if preparing { fork } else { 0 };
-        if let Some((side, _)) = self.started_lane {
-            self.crossing.update(&i.model.lane_lines, side == 1);
+        if self.prepare_side != 0 {
+            if self.started_lane.is_some() {
+                self.crossing
+                    .update(&i.model.lane_lines, self.prepare_side == 1);
+            }
             self.remaining -= i.car.v_ego.max(0.) * DT;
-            if fork == side {
+            if fork != 0 {
                 self.closest = self.closest.min(d);
             }
-            if self.remaining < -100. && (fork != side || d > self.closest + 100.) {
+            if self.remaining < -100. && (fork == 0 || d > self.closest + 100.) {
                 self.started_lane = None;
+                self.prepare_side = 0;
             }
         }
         let route_blocks = !(matches!(
@@ -449,9 +558,12 @@ impl Policy {
                 passing: self.pass != 0,
             };
         }
+        // A solid divider invalidates the candidate itself, including time spent following the lead.
         if self.cooldown > 0.
             || state != State::Off
             || exit_reserved
+            || !matches!(lines[0] % 10, 0 | 5)
+            || lines[0] / 10 == 3 && restricted != Some(false)
             || bus
             || (r.known() && r.lane == 1)
         {
@@ -500,6 +612,9 @@ impl Policy {
             passing: self.pass != 0,
         }
     }
+    pub fn city_line_ready(&self, now: f64, direction: u8) -> bool {
+        self.city_dashed_since[usize::from(direction - 1)].is_some_and(|t| now - t >= 0.3)
+    }
     /// Recheck active fork requests as well as the advance preparation phase.
     pub fn atc_clear(&self, i: &Input, side: &SideState, direction: u8, opening: bool) -> bool {
         let Some(r) = &i.ev4 else { return false };
@@ -511,20 +626,9 @@ impl Policy {
             } else {
                 r.lane.saturating_add(1) >= r.count
             };
-        let previous_crossed = self.started_lane.is_none_or(|(previous, start)| {
-            previous != direction
-                || start > 0
-                    && r.known()
-                    && self.crossing.since >= 0.
-                    && if direction == 1 {
-                        r.lane < start
-                    } else {
-                        r.lane > start
-                    }
-        });
         i.car.can_valid
             && i.indicator.now >= self.retry_after
-            && previous_crossed
+            && self.previous_crossed(r, direction)
             && i.indicator.navigation_valid
             && i.indicator.assistant_valid
             && !r.prohibited
@@ -536,13 +640,7 @@ impl Policy {
                 r,
                 side,
                 s,
-                if opening
-                    && r.controlled
-                    && !r.known()
-                    && i.car.lane_line_info_mono_time > 0
-                    && (0.0..0.35)
-                        .contains(&(i.indicator.now - i.car.lane_line_info_mono_time as f64 * 1e-9))
-                {
+                if opening && r.controlled && !r.known() && fresh_line(i) {
                     Move::Opening
                 } else {
                     Move::Navigation
@@ -577,7 +675,9 @@ impl Policy {
         }
         let line = side.lane_line_info_raw;
         if (!matches!(line, 10 | 15 | 20 | 25 | 30 | 35) && purpose != Move::Opening)
-            || (!passing && (now < self.solid_until[s] || s == 0 && line / 10 == 3))
+            || (!passing
+                && ((purpose != Move::Dashed && now < self.solid_until[s])
+                    || s == 0 && line / 10 == 3))
         {
             return false;
         }
@@ -687,6 +787,11 @@ mod tests {
                 .update(input, &cfg, [&sides[0], &sides[1]], state, false, false)
                 .side
         };
+        input.car.left_lane_line = 21;
+        for _ in 0..30 {
+            assert_eq!(advance(&mut policy, &mut input, State::Off), 0);
+        }
+        input.car.left_lane_line = 10;
         for _ in 0..29 {
             assert_eq!(advance(&mut policy, &mut input, State::Off), 0);
         }
@@ -713,6 +818,7 @@ mod tests {
         assert!(policy.atc_clear(&i, &sides[1], 2, false));
         policy.admitted(request, &i);
         policy.crossing.since = 1.;
+        assert!(!policy.prepare_requested(&i, &sides[1], 2, true));
         assert!(!policy.atc_clear(&i, &sides[1], 2, false));
         sides[1].lane_change_available_geom = false;
         assert_eq!(

@@ -46,6 +46,8 @@ pub struct DesireHelper {
     pub atc_active: u8,
     pub auto_lane_change_enable: bool,
     pub next_lane_change: bool,
+    #[serde(skip)]
+    atc_repeat_crossed: bool,
     pub keep_pulse_timer: f64,
     pub config: Config,
     pub prev_desire_enabled: bool,
@@ -193,6 +195,7 @@ impl Default for DesireHelper {
             ev4_enabled: false,
             auto_lane_change_enable: false,
             next_lane_change: false,
+            atc_repeat_crossed: false,
             keep_pulse_timer: 0.0,
             config: Config::default(),
             prev_desire_enabled: false,
@@ -747,7 +750,6 @@ impl DesireHelper {
         driver: u8,
         remote: Option<&str>,
         ev4: crate::ev4::Request,
-        ev4_missing_highway_lane: bool,
     ) -> (u8, bool) {
         let kind = navigation.atc_type.as_str();
         let tesla = self.tesla.enabled;
@@ -814,9 +816,9 @@ impl DesireHelper {
         } else if matches!(kind, "fork left" | "fork right" | "atc left" | "atc right") {
             // TMAP says this lane already keeps to the route (both lanes of an
             // overpass go straight, a right turn allowed from lanes 3-4): stay.
-            if !ev4_missing_highway_lane && navigation.in_route_lane() {
+            if !self.ev4_enabled && navigation.in_route_lane() {
                 self.atc_active = 0;
-            } else if !ev4_missing_highway_lane
+            } else if !self.ev4_enabled
                 && matches!(kind, "atc left" | "atc right")
                 && navigation.x_dist_to_turn > LAST_LANE_WAIT_M
                 && no_lane_yet(if kind == "atc left" {
@@ -962,7 +964,7 @@ impl DesireHelper {
         // cut the desire mid-turn and the model straightened (2026-11-27 drives): it
         // now waits for the turn hold's TURN_HOLD_DONE_DEG.
         if self.maneuver_type == Maneuver::Turn
-            && self.turn_hold_heading >= TURN_HOLD_DONE_DEG
+            && (self.ev4_enabled || self.turn_hold_heading >= TURN_HOLD_DONE_DEG)
             && car.steering_angle_deg.abs() > 80.0
             && input.model.orientation_rate_z[15].abs() < input.model.orientation_rate_z[5].abs()
         {
@@ -1149,17 +1151,8 @@ impl DesireHelper {
         } else {
             Default::default()
         };
-        let (atc, atc_enabled) = self.atc_blinker(
-            &input.navigation,
-            driver,
-            remote.as_deref(),
-            ev4,
-            self.ev4_enabled
-                && input
-                    .ev4
-                    .as_ref()
-                    .is_some_and(|road| road.controlled && !road.known()),
-        );
+        let (atc, atc_enabled) =
+            self.atc_blinker(&input.navigation, driver, remote.as_deref(), ev4);
         let ev4_automatic = ev4.side != 0 && atc_enabled && !driver_enabled && atc == ev4.side;
 
         if assistant_direction.is_some() {
@@ -1174,6 +1167,21 @@ impl DesireHelper {
             2 => Some(&self.right),
             _ => None,
         };
+        let stock_last_lane = self.ev4_enabled
+            && input.ev4.as_ref().is_some_and(|r| {
+                r.known()
+                    && match blinker {
+                        1 => r.lane == 1,
+                        2 => r.lane == r.count,
+                        _ => false,
+                    }
+            });
+        // Preparation stays active during execution even after the one-shot request is consumed.
+        let freeway_pre = self.ev4_enabled
+            && atc_enabled
+            && !driver_enabled
+            && atc != 0
+            && self.ev4.prepare_direction == atc;
         let atc_requested = atc_enabled
             && self.tesla.app_direction == 0
             && matches!(
@@ -1196,7 +1204,9 @@ impl DesireHelper {
         // turn was missed (route 00000ccb, 단계사거리, cancelled at 29 km/h).
         // Such a request now waits below MIN_SPEED and may start there once
         // `pocket_start_allowed`.
-        let pocket = atc_only && matches!(self.atc_type.as_str(), "atc left" | "atc right");
+        let pocket = !self.ev4_enabled
+            && atc_only
+            && matches!(self.atc_type.as_str(), "atc left" | "atc right");
         // A Bluetooth remote lane change below MIN_SPEED: always a lane change
         // (never the low-speed turn guess), started like a turn pocket.
         let remote_low = self.remote_lane
@@ -1225,14 +1235,20 @@ impl DesireHelper {
         let left_guided = blinker != 1
             || self.atc_type.starts_with("merge")
             || (input.navigation.lane_guides_turn() && input.navigation.current_lane > 1);
-        let atc_auto = atc_only
-            && left_guided
-            && (self.config.atc_without_bsd
-                || match blinker {
-                    1 => self.bsd_seen[0],
-                    2 => self.bsd_seen[1],
-                    _ => false,
-                });
+        let atc_auto = if self.ev4_enabled {
+            atc_only
+                && self.ev4.dashed_ready(blinker)
+                && (!self.next_lane_change || self.atc_repeat_crossed)
+        } else {
+            atc_only
+                && left_guided
+                && (self.config.atc_without_bsd
+                    || match blinker {
+                        1 => self.bsd_seen[0],
+                        2 => self.bsd_seen[1],
+                        _ => false,
+                    })
+        };
         let pocket_blindspot = match blinker {
             1 => car.left_blindspot,
             2 => car.right_blindspot,
@@ -1240,7 +1256,7 @@ impl DesireHelper {
         };
         // 회전 단계(turn left/right)에서 회전 쪽에 포켓차로가 열리면 회전 desire 보다
         // 먼저 한 번 옮긴다. carrot 은 이 단계에서 직진 차로에 남은 채 회전했다.
-        let pocket_request = atc_enabled
+        let pocket_request = !self.ev4_enabled && atc_enabled
             && !driver_enabled
             && !trailer
             && !self.pocket_done
@@ -1302,6 +1318,7 @@ impl DesireHelper {
                     self.turn_desire_state,
                     &self.atc_type,
                     self.maneuver_type,
+                    self.ev4_enabled,
                 ),
                 None => Maneuver::None,
             };
@@ -1335,10 +1352,14 @@ impl DesireHelper {
             lever_decided_turn = lever_type == Some(LeverChoice::Turn);
             if self.maneuver_type == Maneuver::LaneChange
                 && new_type == Maneuver::Turn
-                && !matches!(
+                && (!matches!(
                     self.lane_change_state,
                     State::PreLaneChange | State::Starting
-                )
+                ) || self.ev4_enabled
+                    && self.lane_change_state == State::Starting
+                    && matches!(self.atc_type.as_str(), "turn left" | "turn right")
+                    && self.lane_change_ll_prob < 0.01
+                    && (self.crossing.since >= 0.0 || self.lane_change_timer >= 2.0))
             {
                 self.maneuver_type = Maneuver::Turn;
                 self.lane_change_state = State::Off;
@@ -1353,7 +1374,7 @@ impl DesireHelper {
                     && !driver_enabled
                     && self.tesla.app_direction == 0
                     && matches!(self.atc_type.as_str(), "turn left" | "turn right");
-                if !atc_turn {
+                if self.ev4_enabled || !atc_turn {
                     self.turn_near_open = true;
                 } else if !self.turn_near_open {
                     self.turn_near_open = turn_near(&input.navigation, side, car.v_ego);
@@ -1378,9 +1399,8 @@ impl DesireHelper {
                 self.turn_direction = 0;
                 match self.lane_change_state {
                     State::Off => {
-                        if let Some(side) = side.filter(|_| {
-                            enabled
-                                && (!self.prev_desire_enabled
+                        if let Some(side) = side.filter(|side| {
+                            let new_request = !self.prev_desire_enabled
                                     || pocket_request
                                     || (driver_enabled
                                         && (driver_changed || stalk_press == blinker))
@@ -1392,16 +1412,26 @@ impl DesireHelper {
                                     // To the left only with TMAP: the edge opening
                                     // before a junction reads as a pocket
                                     // (00000cf5 segment 54, from lane 1 of 4).
-                                    || (atc_only
+                                    || (!self.ev4_enabled && atc_only
                                         && left_guided
                                         && self.atc_retry_timer >= ATC_RETRY_S
-                                        && self.atc_cancels < ATC_CANCELS_MAX))
+                                        && self.atc_cancels < ATC_CANCELS_MAX);
+                            enabled
+                                && (if freeway_pre {
+                                    self.ev4
+                                        .prepare_requested(input, side, blinker, new_request)
+                                } else {
+                                    new_request
+                                })
                                 && (!below_speed || pocket || remote_low || pocket_request)
                         }) {
+                            if freeway_pre {
+                                self.ev4.preparing(input, blinker);
+                            }
                             self.lane_change_state = State::PreLaneChange;
                             self.lane_change_ll_prob = 1.0;
                             self.lane_change_delay = self.config.delay_tenths * 0.1;
-                            self.auto_lane_change_enable = last_lane(side);
+                            self.auto_lane_change_enable = last_lane(side) || stock_last_lane;
                             self.next_lane_change = false;
                         }
                     }
@@ -1426,7 +1456,7 @@ impl DesireHelper {
                             let line_release = ((atc_requested && driver_enabled)
                                 || ((atc_only || ev4_automatic) && auto_trigger))
                                 && clear;
-                            if atc_only && last_lane(side) {
+                            if atc_only && (last_lane(side) || stock_last_lane) {
                                 self.auto_lane_change_enable = true;
                             }
                             if !enabled
@@ -1493,7 +1523,20 @@ impl DesireHelper {
                                         && line_release
                                         && side.edge_available
                                         && (side.lane_appeared || side.lane_available_trigger);
-                                    can_start = self.ev4.atc_clear(input, side, blinker, opening);
+                                    let pure_atc = atc_only && !freeway_pre;
+                                    let stable_required = pure_atc
+                                        && (side.lane_line_info_mod == 5
+                                            || matches!(side.lane_line_info_raw, 10 | 30)
+                                                && (blinker == 2
+                                                    || input
+                                                        .ev4
+                                                        .as_ref()
+                                                        .is_some_and(|r| r.controlled)));
+                                    let city = pure_atc
+                                        && input.ev4.as_ref().is_some_and(|r| !r.controlled);
+                                    can_start = (!stable_required || atc_auto)
+                                        && (!city || self.ev4.city_line_ready(now, blinker))
+                                        && self.ev4.atc_clear(input, side, blinker, opening);
                                 }
                                 if can_start
                                     && assistant_direction.is_some()
@@ -1521,13 +1564,15 @@ impl DesireHelper {
                                 if can_start {
                                     if ev4_automatic {
                                         self.ev4.admitted(ev4, input);
-                                        if self.config.ev4.kick_model
-                                            && !car.left_blinker
-                                            && !car.right_blinker
-                                        {
-                                            self.boundary_indicator.own(now, blinker);
-                                            self.own_lamp_solo = false;
-                                        }
+                                    }
+                                    if self.ev4_enabled
+                                        && !driver_enabled
+                                        && self.config.ev4.kick_model
+                                        && !car.left_blinker
+                                        && !car.right_blinker
+                                    {
+                                        self.boundary_indicator.own(now, blinker);
+                                        self.own_lamp_solo = false;
                                     }
                                     self.lane_change_state = State::Starting;
                                     if pocket_request {
@@ -1618,6 +1663,11 @@ impl DesireHelper {
                                 self.lane_change_state = State::PreLaneChange;
                                 self.next_lane_change =
                                     !(driver_enabled && self.queued_lane_change == blinker);
+                                self.atc_repeat_crossed = self.crossing.since >= 0.0;
+                                if freeway_pre {
+                                    self.next_lane_change = false;
+                                    self.lane_change_delay = self.config.delay_tenths * 0.1;
+                                }
                                 self.queued_wait = 0.0;
                             } else {
                                 self.lane_change_state = State::Off;
@@ -1658,8 +1708,12 @@ impl DesireHelper {
         } else {
             0.0
         };
+        if self.ev4_enabled && self.lane_change_state != State::Off {
+            self.ev4.note_busy(now);
+        }
         let cancel = against && (!fork || self.fork_against >= FORK_CANCEL_HOLD_S);
-        if cancel && self.lane_change_state != State::Off {
+        let cancelled_maneuver = cancel && self.lane_change_state != State::Off;
+        if cancelled_maneuver {
             self.lane_change_direction = 0;
             self.lane_change_state = State::Off;
             self.blinker_ignore = true;
@@ -1687,7 +1741,9 @@ impl DesireHelper {
         } else {
             hold
         };
-        self.hold_turn(input, driver);
+        if !self.ev4_enabled {
+            self.hold_turn(input, driver);
+        }
         self.lever_turn = lever_decided_turn && self.turn_direction != 0;
         self.desire = if self.turn_direction != 0 {
             self.lane_change_direction = self.turn_direction;
@@ -1776,8 +1832,8 @@ impl DesireHelper {
             }
         }
         if self.ev4_enabled {
-            if cancel {
-                self.ev4.driver_cancel(now);
+            if cancelled_maneuver {
+                self.ev4.driver_cancel(now, freeway_pre);
             }
             if matches!(previous_state, State::Starting | State::Finishing)
                 && matches!(self.lane_change_state, State::Off | State::PreLaneChange)
@@ -1925,6 +1981,7 @@ fn classify(
     turn_desire: bool,
     atc: &str,
     old: Maneuver,
+    ev4: bool,
 ) -> Maneuver {
     let speed = input.car.v_ego * 3.6;
     let mut score = i32::from(speed < 30.0 || (speed < 40.0 && input.car.a_ego < -1.0));
@@ -1933,13 +1990,23 @@ fn classify(
     score += i32::from(turn_desire);
     if matches!(atc, "turn left" | "turn right") {
         score += 2;
-    } else if matches!(
-        atc,
-        "fork left" | "fork right" | "atc left" | "atc right" | "merge left" | "merge right"
-    ) {
+    } else if matches!(atc, "fork left" | "fork right" | "atc left" | "atc right")
+        || (!ev4 && matches!(atc, "merge left" | "merge right"))
+    {
         score -= 2;
     }
     if score >= 2 {
+        if ev4 {
+            let imminent = matches!(atc, "turn left" | "turn right")
+                && (0.0..=20.0).contains(&input.navigation.x_dist_to_turn)
+                && speed < 35.0
+                && !side.lane_available;
+            return if side.dist_to_edge_far > 4.0 || imminent {
+                Maneuver::Turn
+            } else {
+                old
+            };
+        }
         // carrot required the road edge on that side to be over 4 m away at
         // every speed. At an intersection the model's edge sits on the centre
         // line (~2-4 m), so a blinker below the lane-change speed - where it can
@@ -1984,7 +2051,7 @@ mod atc_last_lane_tests {
             ..Navigation::default()
         };
         helper
-            .atc_blinker(&navigation, 0, None, Default::default(), false)
+            .atc_blinker(&navigation, 0, None, Default::default())
             .0
     }
 
@@ -2008,7 +2075,7 @@ mod atc_last_lane_tests {
         };
         assert_eq!(
             helper
-                .atc_blinker(&navigation, 0, None, Default::default(), false)
+                .atc_blinker(&navigation, 0, None, Default::default())
                 .0,
             0
         );
@@ -2048,7 +2115,7 @@ mod lane_command_tests {
                 argument: argument.into(),
                 ..Navigation::default()
             };
-            let (blinker, _) = helper.atc_blinker(&navigation, 0, None, Default::default(), false);
+            let (blinker, _) = helper.atc_blinker(&navigation, 0, None, Default::default());
             assert_eq!(blinker, expected, "{argument:?}");
             assert_eq!(helper.carrot_cmd_index_last, 7, "{argument:?} is consumed");
         }
@@ -2059,6 +2126,35 @@ mod lane_command_tests {
 mod classify_tests {
     use super::{classify, Maneuver};
     use crate::{side::SideState, types::Input};
+
+    #[test]
+    fn ev4_near_edge_turn_requires_an_imminent_navigation_turn_without_an_outer_lane() {
+        let mut side = SideState::new("right");
+        side.dist_to_edge_far = 2.5;
+        let mut input = Input::default();
+        input.car.v_ego = 20. / 3.6;
+        for (distance, lane, expected) in [
+            (21., false, Maneuver::LaneChange),
+            (20., false, Maneuver::Turn),
+            (0., false, Maneuver::Turn),
+            (-1., false, Maneuver::LaneChange),
+            (10., true, Maneuver::LaneChange),
+        ] {
+            input.navigation.x_dist_to_turn = distance;
+            side.lane_available = lane;
+            assert_eq!(
+                classify(
+                    &input,
+                    &side,
+                    false,
+                    "turn right",
+                    Maneuver::LaneChange,
+                    true
+                ),
+                expected
+            );
+        }
+    }
 
     #[test]
     fn a_blinker_below_lane_change_speed_turns_even_with_a_near_road_edge() {
@@ -2072,7 +2168,7 @@ mod classify_tests {
         ] {
             input.car.v_ego = kph / 3.6;
             // score: below 30 km/h (+1 only there) and no side lane seen (+1)
-            let got = classify(&input, &side, true, "", Maneuver::None);
+            let got = classify(&input, &side, true, "", Maneuver::None, false);
             assert_eq!(got, expected, "{kph}");
         }
         // already in the curb lane in navigation's turn phase: turns below 40
@@ -2090,7 +2186,14 @@ mod classify_tests {
             side.lane_available = lane;
             side.dist_to_edge = edge;
             side.bsd_hold_counter = bsd;
-            let got = classify(&input, &side, false, "turn right", Maneuver::LaneChange);
+            let got = classify(
+                &input,
+                &side,
+                false,
+                "turn right",
+                Maneuver::LaneChange,
+                false,
+            );
             assert_eq!(got, expected, "{kph} {distance} lane {lane} {edge} {bsd}");
         }
         side.lane_available = false;
@@ -2098,7 +2201,7 @@ mod classify_tests {
         side.dist_to_edge_far = 5.;
         input.car.v_ego = 35. / 3.6;
         assert_eq!(
-            classify(&input, &side, true, "", Maneuver::None),
+            classify(&input, &side, true, "", Maneuver::None, false),
             Maneuver::Turn
         );
     }
