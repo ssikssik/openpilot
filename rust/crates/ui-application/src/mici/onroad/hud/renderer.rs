@@ -36,6 +36,7 @@ type OverlayKey = (
     bool,
 );
 pub struct Hud {
+    vehicle: crate::onroad::hud::vehicle_navigation::VehicleHud,
     jetson: crate::onroad::hud::jetson::JetsonHud,
     overlay: openpilot_ui_framework::overlay::PaintLayer<OverlayKey>,
     overlay_state: Option<crate::overlay_state::Shared>,
@@ -73,6 +74,7 @@ impl Hud {
     pub fn new(context: Context, canvas: &mut Canvas, fps: f64) -> Result<Self, Error> {
         Ok(Self {
             jetson: Default::default(),
+            vehicle: Default::default(),
             overlay: openpilot_ui_framework::overlay::PaintLayer::new(1),
             overlay_state: None,
             traffic: None,
@@ -294,6 +296,7 @@ impl Widget for Hud {
         self.overlay = overlay;
         result?;
         self.animate(draw)?;
+        self.vehicle.paint(&self.context, draw, self.state.rect)?;
         Ok(RenderResult::None)
     }
 }

@@ -67,7 +67,16 @@ pub fn data(state: &State) -> Result<NavigationData, Error> {
             },
             None,
         ),
-        position_timestamp: timestamp(state, Channel::Pt, "NEW_MSG_4B4", None),
+        position_timestamp: timestamp(
+            state,
+            Channel::Pt,
+            if state.navigation.ev4 {
+                "CANFD_NAVI_POSITION_363"
+            } else {
+                "NEW_MSG_4B4"
+            },
+            None,
+        ),
         segment_timestamp: timestamp(
             state,
             Channel::Pt,
@@ -160,6 +169,33 @@ pub fn update(
     } else {
         camera
     };
+    if canfd && state.navigation.ev4 {
+        if state.navigation.params_counter == 0 {
+            state.navigation.ev4_guidance.roundabout_hold =
+                state.settings.get_bool("RoundaboutLaneChangeHold")?;
+            state.navigation.ev4_guidance.tunnel_hold =
+                state.settings.get_bool("TunnelLaneChangeHold")?;
+        }
+        let odometer = state.navigation.total_distance;
+        let recent = |stamp: u64, age: u64| {
+            stamp > 0
+                && input
+                    .last_update
+                    .checked_sub(stamp)
+                    .is_some_and(|v| v <= age)
+        };
+        let controlled_segment = recent(input.position_timestamp, 1_000_000_000)
+            && recent(state.navigation.segment_timestamp, 2_000_000_000)
+            && state.navigation.route_state <= 1
+            && matches!(state.navigation.road_class, 1 | 2);
+        state.navigation.ev4_guidance.update(
+            &state.inputs,
+            &input,
+            odometer,
+            controlled_segment,
+            ret.reborrow(),
+        )?;
+    }
     state.navigation.speed_limit(
         &mut output,
         &input,

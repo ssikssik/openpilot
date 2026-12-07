@@ -1,4 +1,5 @@
 pub mod command;
+pub mod ev4;
 pub mod helper;
 pub mod indicator;
 pub mod lever;

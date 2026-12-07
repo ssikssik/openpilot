@@ -228,6 +228,7 @@ pub fn inputs(
         (None, false)
     };
     Ok(Indicator {
+        navigation_valid: helper.ev4_enabled && fresh(state, "carrotMan", now, 0.35)?,
         now,
         valid,
         curvature: Some(f64::from(control.get_actuators()?.get_curvature())),
@@ -285,6 +286,9 @@ mod kick_support_tests {
         let no_lever = support(CANFD_BLINKER_KICK, HYUNDAI_EXT_KICK_NO_LEVER);
         assert!(!no_lever.kick && no_lever.kick_no_lever && no_lever.external);
         let none = support(0, HYUNDAI_EXT_KICK_NO_LEVER);
-        assert!(!none.kick && !none.kick_no_lever, "the ext flag alone means nothing");
+        assert!(
+            !none.kick && !none.kick_no_lever,
+            "the ext flag alone means nothing"
+        );
     }
 }

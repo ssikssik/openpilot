@@ -29,7 +29,11 @@ fn lead(value: radar_state::lead_data::Reader<'_>) -> Lead {
     }
 }
 
+#[path = "ev4_wire.rs"]
+mod ev4_wire;
+
 pub fn desire_input(
+    ev4: bool,
     car: car_state::Reader<'_>,
     model: model_data_v2::Reader<'_>,
     navigation: carrot_man::Reader<'_>,
@@ -54,6 +58,9 @@ pub fn desire_input(
         .collect::<Result<Vec<_>, Error>>()?;
     let position = model.get_position()?;
     Ok(Input {
+        ev4: ev4
+            .then(|| ev4_wire::road(car, model, navigation, radar))
+            .transpose()?,
         car: Car {
             can_valid: car.get_can_valid(),
             left_blinker: car.get_left_blinker(),

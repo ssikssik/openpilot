@@ -199,6 +199,25 @@ pub fn update(state: &mut State, mut ret: car_state::Builder<'_>, now: u64) -> R
                 .push("######## BSM in CAM".into());
         }
     }
+    if state.config.bsm && state.config.candidate == "KIA_EV4" {
+        let mut left = ret.reborrow_as_reader().get_left_blindspot();
+        let mut right = ret.reborrow_as_reader().get_right_blindspot();
+        if let Some(&(channel, name)) = state.inputs.captures.get("front_bsd") {
+            let fresh = state
+                .inputs
+                .message_fresh(channel, name, 16, now, 150_000_000);
+            left |= !fresh || state.inputs.signal(channel, name, "INDICATOR_LEFT", now)? != 0.;
+            right |= !fresh || state.inputs.signal(channel, name, "INDICATOR_RIGHT", now)? != 0.;
+        }
+        if let Some(v) = state.inputs.captured("adrv_0x161")? {
+            left |= get(&v, "BCA_LEFT")? > 0.;
+            right |= get(&v, "BCA_RIGHT")? > 0.;
+        }
+        ret.set_left_blindspot(left);
+        ret.set_right_blindspot(right);
+        ret.set_left_blindspot_oem(left);
+        ret.set_right_blindspot_oem(right);
+    }
     let previous_main = super::fd_buttons::main(state, now)?;
     super::fd_cruise::update(state, ret.reborrow(), now)?;
     super::fd_corner::update(state, ret.reborrow())?;

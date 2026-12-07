@@ -9,7 +9,9 @@
 //!
 //! usage: cargo run --release -p openpilot-driving-modeld --example desire_replay -- CONFIG_JSON RLOG... > out.jsonl
 //! CONFIG_JSON is the desire `Config` (need_torque, bsd, atc_without_bsd,
-//! line_check, delay_tenths, latched_turn, lever_wait).
+//! line_check, delay_tenths, latched_turn, lever_wait). For EV4, supply the
+//! recorded highway lane preparation and overtaking settings under `ev4`.
+//! The replay selects EV4 policy from the recorded carParams fingerprint.
 //! REPLAY_MERGE=START:END:L|R[,...] (log mono seconds) asks "merge left/right"
 //! in those windows where the recorded kind asks nothing (carrot-man merge.rs),
 //! to check an on-ramp merge against a recorded one.
@@ -103,14 +105,34 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut cancel = fork_cancel::ForkCancel::default();
     for path in &args[2..] {
         let bytes = fs::read(path)?;
-        let mut rest: &[u8] = &bytes;
+        // Logger batches can arrive out of timestamp order. A model frame must
+        // only see car/radar/navigation messages already available at that time.
+        let mut events = Vec::new();
+        let mut rest = &bytes[..];
         while !rest.is_empty() {
-            let before = rest.len();
-            let Ok(message) = capnp::serialize::read_message_from_flat_slice(&mut rest, options())
-            else {
-                break;
-            };
-            let span = &bytes[bytes.len() - before..bytes.len() - rest.len()];
+            let start = bytes.len() - rest.len();
+            let message = capnp::serialize::read_message_from_flat_slice(&mut rest, options())?;
+            let event = message.get_root::<event::Reader>()?;
+            if matches!(
+                event.which(),
+                Ok(event::CarParams(_)
+                    | event::CarState(_)
+                    | event::CarControl(_)
+                    | event::CarrotMan(_)
+                    | event::CarrotNavi(_)
+                    | event::RadarState(_)
+                    | event::ModelV2(_))
+            ) {
+                events.push((
+                    event.get_log_mono_time(),
+                    &bytes[start..bytes.len() - rest.len()],
+                ));
+            }
+        }
+        events.sort_by_key(|(t, _)| *t);
+        for (_, span) in events {
+            let message =
+                capnp::serialize::read_message_from_flat_slice(&mut &span[..], options())?;
             let Ok(event) = message.get_root::<event::Reader>() else {
                 continue;
             };
@@ -119,6 +141,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             };
             let own = || capnp::serialize::read_message(&mut &span[..], options()).ok();
             match which {
+                event::CarParams(cp) => {
+                    helper.ev4_enabled = cp?.get_car_fingerprint()?.to_str()? == "KIA_EV4"
+                }
                 event::CarState(_) => car = own(),
                 event::CarControl(_) => control = own(),
                 event::CarrotMan(_) => man = own(),
@@ -151,14 +176,30 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     );
                     let ctl = ctl?;
                     let lane = navi.as_ref().and_then(nav_lane);
+                    let now = event.get_log_mono_time();
+                    let fresh = |message: &Owned| -> capnp::Result<bool> {
+                        let e = message.get_root::<event::Reader>()?;
+                        Ok(e.get_valid()
+                            && now
+                                .checked_sub(e.get_log_mono_time())
+                                .is_some_and(|age| age < 350_000_000))
+                    };
+                    let valid = event.get_valid() && fresh(c)? && fresh(cc)?;
                     let mut input = match wire::desire_input(
+                        helper.ev4_enabled,
                         cs?,
                         model,
                         nav?,
                         lane.as_ref(),
                         rs?,
                         ctl.get_lat_active(),
-                        Indicator::default(),
+                        Indicator {
+                            valid,
+                            assistant_valid: valid && fresh(r)?,
+                            navigation_valid: fresh(m)?,
+                            now: now as f64 * 1e-9,
+                            ..Default::default()
+                        },
                     ) {
                         Ok(input) => input,
                         Err(_) => continue,
@@ -227,7 +268,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }
                     writeln!(
                         out,
-                        "{{\"t\":{},\"v\":{:.2},\"atc\":{:?},\"td\":{},\"rec_lcs\":{},\"rec_dir\":{},\"lcs\":{},\"dir\":{},\"desire\":{},\"avl\":{},\"avr\":{},\"dl\":{:.2},\"dr\":{:.2},\"rla\":{},\"rea\":{},\"rex\":{},\"aa\":{},\"lla\":{},\"lea\":{},\"lex\":{},\"drv\":{},\"pr\":{},\"tq\":{:.2}}}",
+                        "{{\"t\":{},\"v\":{:.2},\"atc\":{:?},\"td\":{},\"rec_lcs\":{},\"rec_dir\":{},\"lcs\":{},\"dir\":{},\"desire\":{},\"signal\":{},\"hold\":{},\"mask\":{},\"avl\":{},\"avr\":{},\"dl\":{:.2},\"dr\":{:.2},\"rla\":{},\"rea\":{},\"rex\":{},\"aa\":{},\"lla\":{},\"lea\":{},\"lex\":{},\"drv\":{},\"pr\":{},\"tq\":{:.2}}}",
                         event.get_log_mono_time(),
                         input.car.v_ego,
                         input.navigation.atc_type,
@@ -237,6 +278,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         state_code(helper.lane_change_state),
                         helper.lane_change_direction,
                         helper.desire,
+                        helper.auto_turn_signal,helper.blinker_hold_direction,helper.boundary_indicator.blocked,
                         u8::from(helper.lane_change_available_left),
                         u8::from(helper.lane_change_available_right),
                         helper.left.dist_to_edge,

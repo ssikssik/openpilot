@@ -103,6 +103,7 @@ impl Publication {
         indicator.valid &= model_valid;
         indicator.assistant_valid &= model_valid;
         let input = wire::desire_input(
+            self.desire.ev4_enabled,
             sources.car,
             data?,
             sources.navigation,

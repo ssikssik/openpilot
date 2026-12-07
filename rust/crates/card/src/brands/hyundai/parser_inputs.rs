@@ -41,7 +41,11 @@ impl Inputs {
             } else if config.candidate == "KIA_EV4" {
                 &[
                     "CANFD_HDA_INFO_364",
+                    "CANFD_NAVI_POSITION_363",
                     "CANFD_NAVI_SEGMENT_099",
+                    "CANFD_NAVI_PROSHORT_094",
+                    "CANFD_NAVI_STUB_09A",
+                    "CANFD_NAVI_TBT_2A3",
                     "CANFD_NAVI_PROFILE_093",
                 ][..]
             } else {
@@ -49,6 +53,15 @@ impl Inputs {
             };
             for name in names {
                 pt.add(name, Some(f64::NAN), false, now)?;
+            }
+            if config.candidate == "KIA_EV4" {
+                for name in [
+                    "EV4_DISPLAY_POWER_ESTIMATE",
+                    "EV4_DRIVE_MOTOR_ESTIMATE",
+                    "EV4_REAR_DRIVE_MOTOR_ESTIMATE",
+                ] {
+                    pt.add(name, Some(f64::NAN), true, now)?;
+                }
             }
             if config.candidate == "KIA_PV5" {
                 if let Some(parser) = &mut alt {

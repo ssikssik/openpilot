@@ -68,8 +68,28 @@ pub fn settings(params: &Params) -> Result<Settings, Error> {
     })
 }
 
-pub fn desire_config(params: &Params) -> Result<Config, Error> {
+pub fn desire_config(params: &Params, ev4: bool) -> Result<Config, Error> {
     Ok(Config {
+        ev4: if ev4 {
+            openpilot_desire::ev4::Settings {
+                kick_model: params.get_bool("CanfdBlinkerKick")?
+                    && integer(params, "CanfdBlinkerKickModelMode")? != 1,
+                pre_lane: params.get_bool("AtcPreLaneChange")?,
+                separate: params.get_bool("VehicleNaviAtcSeparateSettings")?,
+                stock_pre_lane: params.get_bool("VehicleNaviAtcPreLaneChange")?,
+                return_after_pass: params.get_bool("AutoOvertakeReturnEnabled")?,
+                pass: params.get_bool("AutoOvertakeEnabled")?,
+                min_speed: integer(params, "AutoOvertakeMinSpeed")?.clamp(40, 110),
+                drop: integer(params, "AutoOvertakeSpeedDropPct")?.clamp(5, 30),
+                max_drop: integer(params, "AutoOvertakeMaxDropPct")?.clamp(0, 70),
+                fast_diff: integer(params, "AutoOvertakeFastSpeedDiff")?.clamp(0, 50),
+                slow_time: integer(params, "AutoOvertakeSlowTime")?.clamp(3, 30),
+                cooldown: integer(params, "AutoOvertakeCooldown")?.clamp(5, 120),
+                junction_assist: params.get_bool("VehicleNaviJunctionAssist")?,
+            }
+        } else {
+            Default::default()
+        },
         need_torque: integer(params, "LaneChangeNeedTorque")?,
         bsd: integer(params, "LaneChangeBsd")?,
         // default 0: without BSD seen this drive, an ATC change into an existing lane

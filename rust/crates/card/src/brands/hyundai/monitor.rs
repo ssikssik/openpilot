@@ -128,6 +128,15 @@ impl Monitor {
                     )?;
                 } else {
                     let ev4 = config.candidate == "KIA_EV4";
+                    if ev4 {
+                        for (name, key) in [
+                            ("CANFD_NAVI_TBT_2A3", "navi_tbt"),
+                            ("CANFD_NAVI_PROSHORT_094", "navi_proshort"),
+                            ("CANFD_NAVI_STUB_09A", "navi_stub"),
+                        ] {
+                            inputs.capture((Channel::Pt, name, key), false, now)?;
+                        }
+                    }
                     for (name, key) in [
                         (
                             if ev4 {
@@ -137,7 +146,14 @@ impl Monitor {
                             },
                             "hda_info_4a3",
                         ),
-                        ("NEW_MSG_4B4", "navi_position_4b4"),
+                        (
+                            if ev4 {
+                                "CANFD_NAVI_POSITION_363"
+                            } else {
+                                "NEW_MSG_4B4"
+                            },
+                            "navi_position_4b4",
+                        ),
                         (
                             if ev4 {
                                 "CANFD_NAVI_SEGMENT_099"
@@ -178,6 +194,17 @@ impl Monitor {
                 }
             }
             125 => {
+                if config.candidate == "KIA_EV4" {
+                    for channel in [Channel::Pt, Channel::Cam] {
+                        if inputs.capture(
+                            (channel, "BLINDSPOTS_FRONT_CORNER_1", "front_bsd"),
+                            true,
+                            now,
+                        )? {
+                            break;
+                        }
+                    }
+                }
                 inputs.capture(
                     (
                         Channel::Pt,

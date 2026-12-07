@@ -180,6 +180,7 @@ pub fn run(
                 None
             },
         )
+        .with_ev4(fingerprint == "KIA_EV4")
         .with_kick(support.kick)
         .with_tesla(tesla_signals, (process::monotonic() * 1e9) as u64)
         .with_assistant(&fingerprint, native_voice),
@@ -423,8 +424,13 @@ pub fn run(
         let inference_cpu_ms = (thread_cpu() - inference_cpu_start) * 1000.0;
         let published = prediction.is_some();
         if let Some(prediction) = prediction {
-            let config = if (publication.desire.frame + 1).is_multiple_of(100) {
-                Some(parameters::desire_config(&params)?)
+            let config = if (publication.desire.frame + 1).is_multiple_of(100)
+                || publication.desire.ev4_enabled && publication.desire.frame == 0
+            {
+                Some(parameters::desire_config(
+                    &params,
+                    publication.desire.ev4_enabled,
+                )?)
             } else {
                 None
             };

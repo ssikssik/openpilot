@@ -18,6 +18,10 @@ use serde::Serialize;
 
 #[derive(Serialize)]
 pub struct DesireHelper {
+    #[serde(skip)]
+    ev4: crate::ev4::Policy,
+    #[serde(skip)]
+    pub ev4_enabled: bool,
     pub frame: u64,
     pub lane_change_state: State,
     pub lane_change_direction: u8,
@@ -185,6 +189,8 @@ impl Default for DesireHelper {
             carrot_cmd_index_last: 0,
             atc_type: String::new(),
             atc_active: 0,
+            ev4: Default::default(),
+            ev4_enabled: false,
             auto_lane_change_enable: false,
             next_lane_change: false,
             keep_pulse_timer: 0.0,
@@ -335,6 +341,11 @@ impl DesireHelper {
             fingerprint,
             native_signal,
         );
+        self
+    }
+
+    pub fn with_ev4(mut self, enabled: bool) -> Self {
+        self.ev4_enabled = enabled;
         self
     }
 
@@ -729,6 +740,7 @@ impl DesireHelper {
         navigation: &Navigation,
         driver: u8,
         remote: Option<&str>,
+        ev4: crate::ev4::Request,
     ) -> (u8, bool) {
         let kind = navigation.atc_type.as_str();
         let tesla = self.tesla.enabled;
@@ -761,6 +773,13 @@ impl DesireHelper {
                 self.carrot_blinker_state = direction;
                 self.remote_lane = false;
                 blinker = direction;
+            }
+        } else if ev4.side != 0 {
+            if self.atc_active != 2 {
+                blinker = ev4.side;
+                if !ev4.passing {
+                    self.atc_active = 1;
+                }
             }
         } else if matches!(kind, "turn left" | "turn right") {
             if self.atc_active != 2 {
@@ -895,7 +914,7 @@ impl DesireHelper {
     ) -> Result<u8, InvalidModel> {
         input.validate()?;
         self.frame = self.frame.wrapping_add(1);
-        if self.frame.is_multiple_of(100) {
+        if self.frame.is_multiple_of(100) || self.ev4_enabled && self.frame == 1 {
             self.config = config();
         }
         self.update_indicators(input);
@@ -1086,7 +1105,29 @@ impl DesireHelper {
         if self.tesla.enabled {
             self.tesla_app_request(input, remote.as_deref(), driver, stalk_press);
         }
-        let (atc, atc_enabled) = self.atc_blinker(&input.navigation, driver, remote.as_deref());
+        let ev4 = if self.ev4_enabled {
+            let busy = driver_enabled
+                || stalk_press != 0
+                || remote.is_some()
+                || self.carrot_lane_change_count > 0
+                || self.desire_disable_count > 0
+                || (input.navigation.command == "LANECHANGE"
+                    && input.navigation.command_index != self.carrot_cmd_index_last);
+            self.ev4.update(
+                input,
+                &self.config.ev4,
+                [&self.left, &self.right],
+                self.lane_change_state,
+                busy,
+                self.turn_desire_state,
+            )
+        } else {
+            Default::default()
+        };
+        let (atc, atc_enabled) =
+            self.atc_blinker(&input.navigation, driver, remote.as_deref(), ev4);
+        let ev4_automatic = ev4.side != 0 && atc_enabled && !driver_enabled && atc == ev4.side;
+
         if assistant_direction.is_some() {
             // Voice intent travels as a synthesized remote event; it has its
             // own admission and lamp, so it is not a Bluetooth request.
@@ -1185,7 +1226,8 @@ impl DesireHelper {
             atc_only && side.is_some_and(|side| !matches!(side.lane_line_info_mod, 0 | 5));
         let mut auto_trigger = false;
         if let Some(side) = side.filter(|_| enabled && !trailer) {
-            auto_trigger = if self.carrot_lane_change_count > 0
+            auto_trigger = if ev4_automatic
+                || self.carrot_lane_change_count > 0
                 || (self.tesla.enabled && self.tesla.app_direction != 0)
             {
                 side.lane_change_available
@@ -1346,7 +1388,7 @@ impl DesireHelper {
                                 && !side.side_object_detected
                                 && !bsd_active;
                             let line_release = ((atc_requested && driver_enabled)
-                                || (atc_only && auto_trigger))
+                                || ((atc_only || ev4_automatic) && auto_trigger))
                                 && clear;
                             if atc_only && last_lane(side) {
                                 self.auto_lane_change_enable = true;
@@ -1401,6 +1443,9 @@ impl DesireHelper {
                                     && signal_ready
                                     && (!below_speed
                                         || pocket_start_allowed(car.v_ego, side, pocket_blindspot));
+                                if can_start && self.ev4_enabled && atc_only && !torque {
+                                    can_start = self.ev4.atc_clear(input, side, blinker);
+                                }
                                 if can_start
                                     && assistant_direction.is_some()
                                     && !self.tesla.enabled
@@ -1425,6 +1470,16 @@ impl DesireHelper {
                                     self.lane_change_direction = 0;
                                 }
                                 if can_start {
+                                    if ev4_automatic {
+                                        self.ev4.admitted(ev4, input);
+                                        if self.config.ev4.kick_model
+                                            && !car.left_blinker
+                                            && !car.right_blinker
+                                        {
+                                            self.boundary_indicator.own(now, blinker);
+                                            self.own_lamp_solo = false;
+                                        }
+                                    }
                                     self.lane_change_state = State::Starting;
                                     if pocket_request {
                                         self.pocket_done = true;
@@ -1476,7 +1531,7 @@ impl DesireHelper {
                             .update(&input.model.lane_lines, &input.model.lane_line_probs)
                             .is_some_and(|s| s >= LANE_SETTLED_S);
                         if (input.lane_change_prob < 0.02 && self.lane_change_ll_prob < 0.01)
-                            || settled
+                            || (settled && !self.ev4_enabled)
                         {
                             self.lane_change_state = State::Finishing;
                             self.finishing_timer = 0.0;
@@ -1522,14 +1577,19 @@ impl DesireHelper {
         self.left.commit_last();
         self.right.commit_last();
         self.prev_desire_enabled = enabled;
+        let cancel_direction = if self.ev4_enabled && matches!(self.lane_change_direction, 1 | 2) {
+            self.lane_change_direction
+        } else {
+            blinker
+        };
         let against = car.steering_pressed
-            && ((car.steering_torque < 0.0 && blinker == 1)
-                || (car.steering_torque > 0.0 && blinker == 2));
+            && ((car.steering_torque < 0.0 && cancel_direction == 1)
+                || (car.steering_torque > 0.0 && cancel_direction == 2));
         // An ATC fork change ends only on a held push (carrot-man fork_cancel.rs uses
         // the same 0.5 s): a one-frame touch on the wheel at the start of the change
         // dropped the 문막 exit (00000d0e 75:09, closed-loop lane sim). A driver's own
         // lane change still ends on the first push.
-        let fork = atc_only && self.atc_type.starts_with("fork");
+        let fork = !self.ev4_enabled && atc_only && self.atc_type.starts_with("fork");
         self.fork_against = if against && fork {
             self.fork_against + DT
         } else {
@@ -1650,6 +1710,19 @@ impl DesireHelper {
             } else if self.lane_change_state == State::Starting && atc_only {
                 self.auto_turn_signal = self.lane_change_direction;
                 self.auto_turn_signal_lane_change = true;
+            }
+        }
+        if self.ev4_enabled {
+            if cancel {
+                self.ev4.driver_cancel(now);
+            }
+            if matches!(previous_state, State::Starting | State::Finishing)
+                && matches!(self.lane_change_state, State::Off | State::PreLaneChange)
+            {
+                self.ev4.finished(
+                    previous_state == State::Finishing && self.lane_change_ll_prob > 0.99,
+                    &self.config.ev4,
+                );
             }
         }
         Ok(self.desire)
@@ -1847,7 +1920,9 @@ mod atc_last_lane_tests {
             x_dist_to_turn: distance,
             ..Navigation::default()
         };
-        helper.atc_blinker(&navigation, 0, None).0
+        helper
+            .atc_blinker(&navigation, 0, None, Default::default())
+            .0
     }
 
     #[test]
@@ -1868,7 +1943,12 @@ mod atc_last_lane_tests {
             x_dist_to_turn: 190.,
             ..Navigation::default()
         };
-        assert_eq!(helper.atc_blinker(&navigation, 0, None).0, 0);
+        assert_eq!(
+            helper
+                .atc_blinker(&navigation, 0, None, Default::default())
+                .0,
+            0
+        );
     }
 
     #[test]
@@ -1905,7 +1985,7 @@ mod lane_command_tests {
                 argument: argument.into(),
                 ..Navigation::default()
             };
-            let (blinker, _) = helper.atc_blinker(&navigation, 0, None);
+            let (blinker, _) = helper.atc_blinker(&navigation, 0, None, Default::default());
             assert_eq!(blinker, expected, "{argument:?}");
             assert_eq!(helper.carrot_cmd_index_last, 7, "{argument:?} is consumed");
         }

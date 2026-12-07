@@ -25,6 +25,8 @@ pub enum Maneuver {
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 pub struct Config {
+    #[serde(default)]
+    pub ev4: crate::ev4::Settings,
     pub need_torque: i32,
     pub bsd: i32,
     /// AtcLaneChangeNoBsd: ATC changes into an existing lane by itself without having seen BSD work.
@@ -235,6 +237,7 @@ impl Navigation {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(default)]
 pub struct Input {
+    pub ev4: Option<crate::ev4::Road>,
     pub car: Car,
     pub model: Model,
     pub navigation: Navigation,
@@ -250,6 +253,7 @@ pub struct Input {
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(default)]
 pub struct Indicator {
+    pub navigation_valid: bool,
     /// `time.monotonic()` seconds.
     pub now: f64,
     /// modelV2 valid and carState/carControl fresh.
@@ -281,6 +285,7 @@ pub struct Indicator {
 impl Default for Input {
     fn default() -> Self {
         Self {
+            ev4: None,
             car: Car::default(),
             model: Model::default(),
             navigation: Navigation::default(),

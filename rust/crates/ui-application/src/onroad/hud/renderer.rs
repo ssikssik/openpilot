@@ -38,6 +38,7 @@ pub struct Snapshot {
 }
 type OverlayKey = (Option<crate::overlay_state::Key>, bool, bool, i32);
 pub struct Hud {
+    vehicle: crate::onroad::hud::vehicle_navigation::VehicleHud,
     jetson: crate::onroad::hud::jetson::JetsonHud,
     overlay: openpilot_ui_framework::overlay::PaintLayer<OverlayKey>,
     overlay_state: Option<crate::overlay_state::Shared>,
@@ -89,6 +90,7 @@ impl Hud {
         }
         Ok(Self {
             jetson: Default::default(),
+            vehicle: Default::default(),
             overlay: openpilot_ui_framework::overlay::PaintLayer::new(1),
             overlay_state: None,
             state: WidgetState::default(),
@@ -408,6 +410,7 @@ impl Widget for Hud {
         });
         self.exp.render(frame, draw)?;
         self.animate(draw)?;
+        self.vehicle.paint(&self.context, draw, self.state.rect)?;
         let (x, width) = (f64::from(rect.x), f64::from(rect.width));
         let badge = (width * 0.62).min(500.);
         crate::indicator_display::draw(

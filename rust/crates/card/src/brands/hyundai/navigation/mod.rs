@@ -1,3 +1,4 @@
+pub(super) mod ev4;
 mod events;
 mod limits;
 pub mod policy;
@@ -55,7 +56,7 @@ pub struct Navigation {
     /// KIA_PV5: wrapped 0x364/0x093 with the 0x380 section status.
     pub wrapped: bool,
     /// KIA_EV4 (carrot 693efb885/e48fff204): wrapped 0x364/0x099/0x093;
-    /// position stays on 0x4B4.
+    /// position is carried on 0x363.
     pub ev4: bool,
     pub total_distance: f64,
     pub speed_limit_distance: f64,
@@ -82,6 +83,7 @@ pub struct Navigation {
     pub school_uses_status: bool,
     pub pv5_section_previous: bool,
     pub pv5_completed_speed: f64,
+    pub(super) ev4_guidance: ev4::Guidance,
     next_event: u64,
 }
 
@@ -127,6 +129,7 @@ impl Navigation {
             school_uses_status: false,
             pv5_section_previous: false,
             pv5_completed_speed: 0.,
+            ev4_guidance: Default::default(),
             next_event: 0,
         }
     }

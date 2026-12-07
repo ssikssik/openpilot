@@ -11,6 +11,7 @@ pub enum Anchor {
     CenterTop,
     LeftTop,
     RightTop,
+    RightBottom,
     LeftCenter,
     Center,
     RightCenter,
@@ -42,6 +43,10 @@ pub fn text(draw: &mut dyn Draw, label: Text<'_>) -> Result<(), Error> {
             x -= f64::from(measured.x) * 0.5;
         }
         Anchor::LeftTop => {}
+        Anchor::RightBottom => {
+            x -= f64::from(measured.x);
+            y -= f64::from(measured.y);
+        }
         Anchor::RightTop => {
             x -= f64::from(measured.x);
         }
