@@ -62,6 +62,13 @@ struct CarrotMan @0x81c2f05a394cf4af {
 	positionSource @45 :Text;
 	positionHeadingValid @46 :Bool;
 	atcLanes @47 :Text;
+	vehicleNaviCurveCurrentSpeed @48 : Float32; # distance-adjusted 0x094/0x4BA/0x098 curve candidate at current position, kph; 0 when unavailable
+	vehicleNaviCurveIsRamp @49 : Bool; # true when the active curve candidate comes from a 0x098 branch ramp
+	vehicleNaviJunctionType @50 : UInt8; # 0 none, 1 diverge/fork, 2 merge
+	vehicleNaviJunctionSide @51 : UInt8; # 0 unknown, 1 left, 2 right
+	vehicleNaviJunctionDistance @52 : Int32; # meters to junction (0 while inside taper zone)
+	externalRouteActive @53 : Bool; # connected Carrot TBT/route owner; excludes Waze speed-only input
+	vehicleNaviAtcActive @54 : Bool; # current ATC guidance comes from stock navigation
 }
 
 struct CarrotNaviState @0xaedffd8f31e7b55d {

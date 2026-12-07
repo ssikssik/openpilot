@@ -1,5 +1,8 @@
 # 설정 이해하기
 
+
+속도·거리의 mph/ft/mi 표시와 입력은 기기의 미터법 설정을 따릅니다. [단위와 크루즈 길게 누르기](speed-deceleration.md)를 참고하세요.
+
 [English](../en/settings.md)
 
 CarrotAssist 0.2.8의 **폰 직접 음성**에서는 “가속도 설정을 찾아줘”로 관련 항목을 볼 수 있습니다. 기기에서 설정값 조회·변경을 한 번 허용하면 “가속도 설정 0을 240으로 바꿔줘”처럼 이름과 정수를 지정해 변경할 수 있습니다. ChatGPT 계정이나 MCP 등록은 필요 없습니다. 같은 음성 세션에서 “첫 번째 거 240으로 바꿔줘”라고 해도 됩니다. [폰 직접 음성 사용법](carrot-assist.md)
@@ -179,6 +182,7 @@ Carrot Web 설정 화면에서는 다음 기능을 사용할 수 있습니다.
 | 고급 토크·토크 계수 | `LateralTorqueCustom`, `LateralTorqueAccelFactor`, `LateralTorqueFriction`, `LateralTorqueKpV`, `LateralTorqueKiV`, `LateralTorqueKf`, `LateralTorqueKd` | 커스텀 토크 제어 계수 |
 | 고급 토크·검색 전용 | `NNFF` | 토크 조향의 신경망 피드포워드 옵션 |
 | 고급 토크·조향 제한 | `CustomSteerMax`, `CustomSteerDeltaUp`, `CustomSteerDeltaDown`, `CustomSteerDeltaUpLC`, `CustomSteerDeltaDownLC` | 최대 조향 토크와 토크 변화율 제한 |
+| 광각 모델 입력 | `ModelWideFov` | 실험용 광각 모델 시야각 |
 
 `ATC 차선변경 BSD 없이 허용`(`AtcLaneChangeNoBsd`)은 기본값 `0`입니다. 내비 자동 턴(ATC)이 회전 전에 이미 있는 옆 차로로 옮길 때, 그쪽 BSD가 이번 주행에서 작동한 뒤에만 스스로 시작합니다. BSD가 없는 차는 `1`로 켜면 BSD 확인 없이 스스로 시작하며, 운전자가 옆·뒤를 직접 확인해야 합니다. [동작 조건](lane-change.md#atclanechangenobsd--atc-차선변경-bsd-없이-허용)을 참고하세요.
 
@@ -245,6 +249,8 @@ VW MEB(ID.4 포함)에도 수동 조향비와 학습 비율이 적용됩니다. 
 `AutoNaviSpeedCtrlMode`는 `0` 미사용, `1` 과속카메라, `2` 과속카메라+방지턱, `3` 과속카메라+방지턱+이동식카메라입니다.
 
 외부 내비 연결 중에는 감속·카운트다운·내비 속도 표시에 외부 내비만 사용합니다. 외부 내비의 안내 항목이 없어도 순정 내비는 제외하며, 연결 종료 또는 수신 시간 초과가 확인되면 순정 내비 설정을 다시 적용합니다.
+
+순정 내비 커브 감속과 분기·합류 가속 완화는 기본 꺼짐이며, 지원되는 내비 형식과 유효한 경로·도로 정보가 필요합니다. 외부 내비가 우선합니다. 여섯 설정의 조건과 범위는 [커브·턴 상세 설명](speed-deceleration.md#curve-turn)을 참고하세요.
 
 `VehicleSpeedCameraControlMode=2`는 차량 수신 카메라의 실제 감속이 시작된 뒤 새로 가속페달을 밟으면 현재 이벤트를 무시하려는 의사로 판단합니다. 감속구간에서 가속으로 도달한 최고속도를 하한으로 유지하고 이벤트가 끝나면 초기화하며, 감속 전부터 계속 밟은 입력은 오버라이드를 시작하지 않습니다.
 
@@ -370,11 +376,20 @@ Jetson HUD에는 `jetSON` 아래에 Jetson 내부 센서의 최고 온도가 표
 
 `CarrotVisionEnabled`를 켜면 외부 HUD와 웹 카메라뷰를 함께 사용할 수 있습니다. 동시 영상 사용 시 기기 부하가 증가할 수 있습니다. 사용 방법은 [웹당근 안내](carrot-web.md)를 참고하세요.
 
+`ClusterHud`(외부 HUD 활성화)는 **본체 USB에 직접 연결한 HUD**를 켜고 끄는 설정입니다. Jetson에 연결한 HUD는 이 값이 `0`이어도 자동 실행되며, 기본적으로 시동 OFF 시 화면을 끕니다. 시동 OFF에도 표시하려면 기존 `ClusterHudDebug`의 항상 켜기를 사용합니다. 밝기·화면 구성 설정은 Jetson HUD에도 적용됩니다.
+
+ESP32-S3 Wi-Fi 디스플레이 지원은 제거되었습니다. USB 디스플레이를 Jetson에 연결하세요. 지원 수신기는 추론 중 제한된 USB 전송으로 HUD·지도·신호등 정보를 받으며, 구형 수신기는 업데이트 전까지 Wi-Fi를 사용합니다. Git Pull로 업데이트하고 Jetson 런타임이 바뀌면 양쪽 장치를 재부팅합니다.
+
+
+Jetson HUD에는 `jetSON` 아래에 Jetson 내부 센서의 최고 온도가 표시됩니다. 전체 내비게이션·그래프 화면에서는 우측 상단에 표시하며, 온도 정보가 3초 이상 갱신되지 않으면 `--°C`로 바뀝니다. 각 센서의 장치 설정 온도 한계보다 5°C 낮은 지점부터 상단에 온도 높음 경고, 한계 도달 시 과열 경고를 표시합니다. 예를 들어 성능 제한 온도가 99°C인 장치는 94°C부터 사전 경고합니다. 경고가 나타나면 팬과 통풍 상태를 확인하세요. 차량 운전 경고가 우선 표시되며, 이 온도 표시는 본체 온도·메모리 통계와 구분됩니다. 이 기능은 업데이트된 Jetson HUD 소프트웨어가 필요합니다.
+
+`CarrotVisionEnabled`를 켜면 외부 HUD와 웹 카메라뷰를 함께 사용할 수 있습니다. 동시 영상 사용 시 기기 부하가 증가할 수 있습니다. 사용 방법은 [웹당근 안내](carrot-web.md)를 참고하세요.
+
 | 중분류 | 파라미터 | 용도 |
 |---|---|---|
 | 정보 표시 | `ShowDebugUI`, `ShowTpms`, `ShowDateTime`, `ShowPathEnd`, `ShowDeviceState`, `ShowLaneInfo`, `ShowRadarInfo`, `ShowRouteInfo`, `ShowPlotMode`, `ShowNavMap` | 주행 화면의 디버그, 타이어, 시간, 차선, 레이더와 경로 정보, 지도 |
 | 경로 표시 | `ShowPathMode`, `ShowPathColor`, `ShowPathColorCruiseOff`, `ShowPathModeLane`, `ShowPathColorLane` | 레인리스·레인모드·크루즈 OFF 상태의 경로 모양과 색상 |
-| 밝기·주행화면 | `ShowCustomBrightness`, `ShowModelView`, `ShowCameraWithCluster` | 주행 중 밝기, 카메라·모델 표시 조합과 외부 HUD 연결 중 본체 카메라 표시 |
+| 밝기·주행화면 | `ShowCustomBrightness`, `ScreenOn`, `ShowModelView`, `ShowCameraWithCluster` | 주행 중 밝기, C4 화면 켜기·끄기, 카메라·모델 표시 조합과 외부 HUD 연결 중 본체 카메라 표시 |
 | 외부 HUD·기본 | `ClusterHud`, `ClusterHudBrightness`, `ClusterHudOrientation`, `ClusterHudMirror`, `ClusterHudTheme`, `ClusterNaviMapTheme`, `ClusterNaviMapType`, `ClusterNaviMapFps` | TURZX 외부 HUD, 밝기, 화면 회전, 미러링과 지도 테마 |
 | 외부 HUD·화면·카메라 | `ClusterHudEncoder`, `ClusterHudScreenMode`, `ClusterHudPanelLayout`, `ClusterHudCameraViewMode` | 인코더와 화면·카메라·좌우 패널 구성 |
 | 외부 HUD·레이더 표시 | `ClusterHudRadarInfo`, `ClusterHudRadarDisplay`, `ClusterHudRadarSourceColor` | 외부 HUD의 레이더 정보와 색상 |
@@ -413,6 +428,10 @@ Onroad에서는 본체 UI가 CPU 6번, 외부 HUD가 CPU 7번을 일반 스케�
 외부 HUD가 USB로 연결된 동안 `ShowCameraWithCluster=0`이면 일반 C3/C3X와 mici의 본체 주행 화면은 검은 배경으로 전환하고 카메라 영상과 모델 경로 렌더링을 생략합니다. `1`이면 이 연결 전용 억제를 해제해 본체 카메라 영상과 기존 주행화면 렌더 경로를 사용합니다. 값은 주행 중에도 최대 약 5초 안에 반영됩니다. 어느 값에서도 속도·제한속도·운전자 상태·경고·주행 상태 테두리 등 본체 HUD는 계속 표시되며, 외부 HUD 연결이 끊기면 이 옵션은 화면에 영향을 주지 않습니다. `0`에서도 `camerad`와 모델 입력은 계속 동작하고 본체 화면의 중복 렌더링만 줄입니다.
 
 `ClusterHudScreenMode`의 최종 화면 구성은 다음과 같습니다.
+
+`thftgr/carrot-wip-cluster`에서는 onroad 상태의 P 기어에서 주차 화면, R 기어에서 후진 참고 화면이 선택한 모드보다 우선합니다. P는 시계·공기압·주행 통계·제공되는 배터리 값을, R은 조향각에 따른 예상 경로와 후측방 상태를 표시합니다. 다른 기어 또는 offroad에서는 기존 `carrot-wip` 화면으로 돌아갑니다. 주행 화면과 본체 화면 꺼짐 동작은 바뀌지 않습니다.
+
+P/R 차량 그림은 인식된 지원 차종을 따르며 일치하는 모델이 없으면 EV6를 사용합니다. 후진 선은 EV6 제원의 참고 그림이며 실제 후방 영상이나 장애물 검출 결과가 아닙니다. `/data/ev6_park_screen_off` 또는 `/data/ev6_reverse_screen_off` 파일로 해당 화면만 끌 수 있습니다. 주차 날씨 조회는 `/data/ev6_weather_off`로 끌 수 있으며, 마지막 위치를 약 1km 단위로 반올림해 Open-Meteo에 조회하고 최대 1시간 동안 캐시합니다.
 
 - `-1`은 카메라 뷰 `0`, `1`의 3D 화면에서만 정보 패널과 월드 이동을 제거하고 전체 폭을 사용합니다. 왼쪽 HUD는 기존 여백을 유지하고, 오른쪽 게이지·TPMS는 물리 화면 오른쪽 여백에 맞추며, 시계·월드·방향지시등은 전체 화면 중앙축을 사용합니다. 로드카메라 뷰 `2`에서는 내비 유무에 따른 자동 주행 리포트와 `ClusterHudPanelLayout`까지 `0`과 완전히 동일하게 동작합니다.
 - `0`은 기본 화면입니다. 내비가 수신되면 내비 패널을, 수신되지 않으면 주행 리포트를 자동으로 표시합니다.

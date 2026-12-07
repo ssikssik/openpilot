@@ -6,6 +6,7 @@ from openpilot.selfdrive.controls.lib.drive_helpers import CONTROL_N
 from openpilot.common.pid import PIDController
 from openpilot.selfdrive.modeld.constants import ModelConstants
 from openpilot.common.params import Params
+from opendbc.car.hyundai.values import is_ray_pedal_control
 from openpilot.selfdrive.controls.lib.cruise_coasting import (
   CruiseCoastingControl, MAX_PLAN_AGE, coasting_relief, no_coasting_lead,
 )
@@ -18,6 +19,15 @@ HYUNDAI_LONGITUDINAL_KF = 1.0
 STOPPING_ACCEL_DEFAULT = -50  # Params use hundredths of m/s^2
 STOPPING_ACCEL_MIN = -100
 STOPPING_ACCEL_MAX = -50
+
+GAS_RELEASE_ARM_FRAMES = round(0.5 / DT_CTRL)
+GAS_RELEASE_CLEAR_FRAMES = round(0.25 / DT_CTRL)
+GAS_RELEASE_MIN_SPEED = 8.3  # m/s
+GAS_RELEASE_MIN_GAP = 6.0  # m
+GAS_RELEASE_SHORT_HEADWAY = 0.50  # s
+GAS_RELEASE_RECOVERY_HEADWAY = 0.65  # s
+GAS_RELEASE_MAX_DPATH = 1.2  # m
+GAS_RELEASE_MAX_RADAR_AGE = 0.20  # s
 
 LongCtrlState = car.CarControl.Actuators.LongControlState
 
@@ -62,6 +72,48 @@ def long_control_state_trans(CP, active, long_control_state, v_ego,
         long_control_state = LongCtrlState.pid
   return long_control_state
 
+class GasReleaseLeadGuard:
+  """Inhibit propulsion on ACC handover when a measured in-path lead is very close."""
+
+  def __init__(self):
+    self.arm_frames = 0
+    self.clear_frames = 0
+    self.blocked = False
+
+  def update(self, active, cs, lead, radar_valid):
+    if cs.gasPressed or cs.brakePressed:
+      self.arm_frames = GAS_RELEASE_ARM_FRAMES if cs.gasPressed and not cs.brakePressed else 0
+      self.clear_frames = 0
+      self.blocked = False
+      return False
+
+    armed = self.arm_frames > 0
+    self.arm_frames = max(0, self.arm_frames - 1)
+    if not active or cs.vEgo < GAS_RELEASE_MIN_SPEED:
+      self.clear_frames = 0
+      self.blocked = False
+      return False
+    if not (armed or self.blocked):
+      return False
+
+    headway = GAS_RELEASE_RECOVERY_HEADWAY if self.blocked else GAS_RELEASE_SHORT_HEADWAY
+    close = (
+      radar_valid and lead.status and (lead.radar or lead.modelProb >= 0.9)
+      and math.isfinite(lead.dRel) and math.isfinite(lead.dPath) and math.isfinite(lead.vRel)
+      and abs(lead.dPath) <= GAS_RELEASE_MAX_DPATH
+      and 0.0 < lead.dRel <= max(GAS_RELEASE_MIN_GAP, cs.vEgo * headway)
+      and (lead.dRel <= GAS_RELEASE_MIN_GAP or lead.vRel < 1.0)
+    )
+    if close:
+      self.blocked = True
+      self.clear_frames = 0
+    elif self.blocked:
+      self.clear_frames += 1
+      if self.clear_frames >= GAS_RELEASE_CLEAR_FRAMES:
+        self.blocked = False
+    return self.blocked
+
+
 class LongControl:
   def __init__(self, CP):
     self.CP = CP
@@ -70,7 +122,11 @@ class LongControl:
                              (CP.longitudinalTuning.kiBP, CP.longitudinalTuning.kiV),
                              k_f=CP.longitudinalTuning.kf, rate=1 / DT_CTRL)
     self.last_output_accel = 0.0
+    self.smooth_lead_stop = False
     self.coasting = CruiseCoastingControl()
+    self.gas_release_lead_guard = (
+      GasReleaseLeadGuard() if getattr(CP, "carFingerprint", "") == "KIA_EV4" and CP.openpilotLongitudinalControl else None
+    )
 
 
     self.params = Params()
@@ -78,9 +134,14 @@ class LongControl:
     self._refresh_stopping_accel()
     self.j_lead = 0.0
 
-    self.hyundai_fixed_longitudinal_tuning = CP.brand == "hyundai"
+    ray_pedal_control = is_ray_pedal_control(CP)
+    self.hyundai_fixed_longitudinal_tuning = CP.brand == "hyundai" and not ray_pedal_control
     if self.hyundai_fixed_longitudinal_tuning:
       self._apply_hyundai_longitudinal_tuning()
+    elif ray_pedal_control:
+      self._refresh_longitudinal_tuning()
+    elif CP.brand == "toyota":
+      self._apply_toyota_longitudinal_tuning()
 
     self.use_accel_pid = False
     if CP.brand == "toyota":
@@ -107,6 +168,8 @@ class LongControl:
   def _refresh_longitudinal_tuning(self):
     if self.hyundai_fixed_longitudinal_tuning:
       self._apply_hyundai_longitudinal_tuning()
+    elif self.CP.brand == "toyota":
+      self._apply_toyota_longitudinal_tuning()
     elif len(self.CP.longitudinalTuning.kpBP) == 1 and len(self.CP.longitudinalTuning.kiBP) == 1:
       longitudinalTuningKpV = self.params.get_float("LongTuningKpV") * 0.01
       longitudinalTuningKiV = self.params.get_float("LongTuningKiV") * 0.001
@@ -114,17 +177,28 @@ class LongControl:
       self.pid._k_i = (self.CP.longitudinalTuning.kiBP, [longitudinalTuningKiV])
       self.pid.k_f = self.params.get_float("LongTuningKf") * 0.01
 
+  def _apply_toyota_longitudinal_tuning(self):
+    # Toyota's CarController closes the acceleration loop at the PCM send rate.
+    # Pass the planner target through; a second acceleration PID here feeds
+    # measured-acceleration noise and duplicate correction into that loop.
+    self.pid._k_p = ([0.0], [0.0])
+    self.pid._k_i = ([0.0], [0.0])
+    self.pid.k_f = 1.0
+
   def reset(self):
     self.pid.reset()
     self.coasting.reset()
 
-  def update(self, active, CS, long_plan, accel_limits, t_since_plan, radarState):
+  def update(self, active, CS, long_plan, accel_limits, t_since_plan, radarState, radar_valid=True, radar_age=0.0):
 
     soft_hold_active = CS.softHoldActive > 0
     a_target_ff = long_plan.aTarget
     v_target_now = long_plan.vTargetNow
     j_target_now = long_plan.jTargetNow
     should_stop = long_plan.shouldStop
+    hold_gas_release = self.gas_release_lead_guard is not None and self.gas_release_lead_guard.update(
+      active, CS, radarState.leadOne, radar_valid and 0.0 <= radar_age <= GAS_RELEASE_MAX_RADAR_AGE,
+    )
 
     self.readParamCount += 1
     if self.readParamCount >= 100:
@@ -138,15 +212,33 @@ class LongControl:
     self.pid.neg_limit = accel_limits[0]
     self.pid.pos_limit = accel_limits[1]
 
+    smooth_lead_stop = (
+      getattr(long_plan, "smoothLeadStop", False)
+      and active and radar_valid and not soft_hold_active and not CS.brakePressed and not CS.gasPressed and not CS.standstill
+      and self.long_control_state in (LongCtrlState.pid, LongCtrlState.stopping)
+      and not long_plan.fcw
+      and 0.0 <= t_since_plan <= 0.15 and -2.0 <= long_plan.smoothLeadAccel <= 0.0
+      and (lead := radarState.leadOne).status and lead.radar and abs(lead.vLead) <= 0.25
+      and lead.radarTrackId == long_plan.smoothLeadTrackId and lead.dRel >= long_plan.smoothLeadMinRange
+      and (not (other := radarState.leadTwo).status or other.radarTrackId == lead.radarTrackId
+           or other.dRel > lead.dRel + 2.0)
+    )
     self.long_control_state = long_control_state_trans(self.CP, active, self.long_control_state, CS.vEgo,
                                                        should_stop, CS.brakePressed,
                                                        CS.cruiseState.standstill, CS.aEgo, self.stopping_accel, radarState)
     if active and soft_hold_active:
       self.long_control_state = LongCtrlState.stopping
-
+    self.smooth_lead_stop = smooth_lead_stop and self.long_control_state in (LongCtrlState.pid, LongCtrlState.stopping)
     if self.long_control_state == LongCtrlState.off:
       self.reset()
       output_accel = 0.
+
+    elif self.smooth_lead_stop:
+      # The reference already matches measured position and speed at each solve.
+      a_target_ff = long_plan.smoothLeadAccel
+      j_target_now = long_plan.smoothLeadJerk
+      output_accel = a_target_ff
+      self.reset()
 
     elif self.long_control_state == LongCtrlState.stopping:
       output_accel = self.last_output_accel
@@ -184,6 +276,9 @@ class LongControl:
         error = v_target_now - CS.vEgo
       previous_integral = self.pid.i
       output_accel = self.pid.update(error, speed=CS.vEgo, feedforward=a_target_ff)
+      if hold_gas_release and output_accel > 0.0:
+        # A clipped propulsion command must not build up in the integrator.
+        self.pid.i = min(previous_integral, 0.0)
       if relief > 0.0 and output_accel < 0.0:
         # Preserve the ordinary PID exactly for positive commands and at 0%.
         # Do not integrate a speed error whose braking output we are suppressing.
@@ -194,4 +289,8 @@ class LongControl:
         self.coasting.reset()
 
     self.last_output_accel = np.clip(output_accel, accel_limits[0], accel_limits[1])
+    if hold_gas_release:
+      self.last_output_accel = min(self.last_output_accel, 0.0)
+      a_target_ff = min(a_target_ff, 0.0)
+      j_target_now = min(j_target_now, 0.0)
     return self.last_output_accel, a_target_ff, j_target_now

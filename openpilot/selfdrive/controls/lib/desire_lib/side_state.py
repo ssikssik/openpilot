@@ -1,5 +1,7 @@
+import math
 from dataclasses import dataclass, field
 from collections import deque
+from itertools import pairwise
 
 import numpy as np
 from openpilot.common.realtime import DT_MDL
@@ -26,6 +28,36 @@ SIDE_BSD_RECEDING_CLEAR_MIN_DREL = 5.0
 SIDE_BSD_RECEDING_MIN_DREL_GAIN = 1.0
 SIDE_BSD_RECEDING_CONFIRM_SEC = 0.25
 SIDE_BSD_RECEDING_MAX_DREL_STEP_BACK = 0.25
+
+# The OEM indicator stays on until the car we just passed is ~17 m behind. The rear-corner
+# distance (carState.left/rightRearLongDist, one object at a time) shows it falling back.
+SIDE_BSD_REAR_MIN_DIST = 8.0
+SIDE_BSD_REAR_MAX_DIST = 24.8  # display saturates ~24.8-25.5: an approaching car beyond it is unseen
+SIDE_BSD_REAR_WINDOW_SEC = 0.5
+SIDE_BSD_REAR_MIN_RATE = 1.0   # m/s, distance growing = receding
+SIDE_BSD_REAR_MAX_STEP = 2.0   # m per frame; a larger jump is a different object
+SIDE_BSD_REAR_JUMP_HOLD_SEC = 2.0  # after a jump up from a near object (< MIN_DIST) that object may still be beside us
+
+# Rear corner radar display saturates at 24.9-25.0 m while tracking vehicles up to ~90 m behind.
+# Use 24.85 m so Cap'n Proto Float32 24.9 (~24.8999996) is cleanly classified as saturated while
+# 24.8 (~24.7999992) remains measured.
+SIDE_REAR_FAR_MIN_DIST = 24.85
+SIDE_REAR_FAR_RECEDE_MIN_DIST = 18.0
+SIDE_REAR_FAR_HOLD_SEC = 1.0
+SIDE_REAR_FAR_RECEDE_GRACE_SEC = 0.5
+
+# Real-time 20 Hz closing-speed & TTC estimation from measured ADRV_0x1EA rear corner distances (< 24.85 m).
+# Bridges the 15-24.8 m gap between saturated far-rear detection (25-90 m) and OEM BSD onset (~15 m).
+SIDE_REAR_TTC_WINDOW_SEC = 0.5
+SIDE_REAR_TTC_MIN_SAMPLES = 6
+SIDE_REAR_TTC_MAX_STEP = 2.5
+SIDE_REAR_TTC_MIN_CLOSING_MPS = 1.5
+SIDE_REAR_TTC_BASE_SEC = 4.5
+SIDE_REAR_TTC_HIGH_SPEED_SEC = 5.5
+SIDE_REAR_TTC_HIGH_SPEED_MPS = 95.0 / 3.6
+SIDE_REAR_TTC_MAX_LAT_M = 4.6
+SIDE_REAR_TTC_HOLD_SEC = 1.0
+SIDE_REAR_TTC_HANDOFF_SEC = 0.5
 
 
 @dataclass
@@ -77,6 +109,22 @@ class SideState:
   bsd_receding_frames: int = 0
   bsd_receding_start_d_rel: float = 0.0
   bsd_receding_last_d_rel: float = 0.0
+  bsd_rear_dist_history: deque = field(default_factory=lambda: deque(maxlen=1 + round(SIDE_BSD_REAR_WINDOW_SEC / DT_MDL)))
+  bsd_rear_receding: bool = False
+  bsd_rear_jump_frames: int = 0
+  bsd_rear_last_valid: float = 0.0
+  rear_far_last_dist: float = 0.0
+  rear_far_prev_delta: float = 0.0
+  rear_far_receded_out: bool = False
+  rear_far_recede_grace_counter: int = 0
+  rear_far_approaching: bool = False
+  rear_far_hold_counter: int = 0
+  rear_ttc_history: deque = field(default_factory=lambda: deque(maxlen=1 + round(SIDE_REAR_TTC_WINDOW_SEC / DT_MDL)))
+  rear_closing_speed: float = 0.0
+  rear_ttc_s: float = float("inf")
+  rear_lat_dist_m: float = 0.0
+  rear_ttc_approaching: bool = False
+  rear_ttc_hold_counter: int = 0
 
   # computed lane change availability (includes BSD+object)
   lane_change_available_geom: bool = False
@@ -133,7 +181,10 @@ class SideState:
                        blindspot: bool,      # carstate.leftBlindspot/rightBlindspot
                        ignore_bsd: bool,
                        bsd_hold_sec: float = 2.0,
-                       radar_objects=()):
+                       radar_objects=(),
+                       rear_dist: float = 0.0,  # masked rear dist for BSD receding release, 0 = nothing reported
+                       raw_rear_dist: float | None = None,  # unmasked carstate.left/rightRearLongDist
+                       raw_rear_lat: float = 0.0):  # unmasked carstate.left/rightRearLatDist (m)
     radar_objects = tuple(radar_objects)
     corner_objects = tuple(obj for obj in radar_objects if self._is_corner_radar_object(obj))
     primary_object_detected = self._side_lead_is_unsafe(v_ego, radar_obj)
@@ -149,7 +200,15 @@ class SideState:
 
     # Hold BSD detection for a short period after it is observed.
     self.bsd_detected_now = bool(blindspot)
-    if self.bsd_detected_now and not ignore_bsd:
+    self.bsd_rear_receding = self._bsd_rear_receding(rear_dist)
+    eff_raw_rear = rear_dist if raw_rear_dist is None else raw_rear_dist
+    was_rear_far_approaching = self.rear_far_approaching
+    self._update_rear_far(eff_raw_rear, ignore_bsd)
+    self._update_rear_ttc(v_ego, eff_raw_rear, raw_rear_lat, ignore_bsd, was_rear_far_approaching)
+    if self.bsd_rear_receding and not ignore_bsd:
+      # The indicator is showing the car we just passed: no hold while it keeps falling back.
+      self.bsd_hold_counter = 0
+    elif self.bsd_detected_now and not ignore_bsd:
       self.bsd_hold_counter = int(bsd_hold_sec / DT_MDL)
       self._reset_bsd_receding_track()
     elif not ignore_bsd:
@@ -168,6 +227,151 @@ class SideState:
     else:
       self.bsd_hold_counter = 0
       self._reset_bsd_receding_track()
+
+  @property
+  def rear_far_blocked(self) -> bool:
+    return self.rear_far_approaching or self.rear_far_hold_counter > 0
+
+  @property
+  def rear_ttc_blocked(self) -> bool:
+    return self.rear_ttc_approaching or self.rear_ttc_hold_counter > 0
+
+  def _update_rear_ttc(self, v_ego: float, raw_rear_dist: float, raw_rear_lat: float,
+                       ignore_bsd: bool, was_rear_far_approaching: bool):
+    d = float(raw_rear_dist) if isinstance(raw_rear_dist, (int, float)) and math.isfinite(raw_rear_dist) else 0.0
+    lat = float(raw_rear_lat) if isinstance(raw_rear_lat, (int, float)) and math.isfinite(raw_rear_lat) else 0.0
+    self.rear_lat_dist_m = lat if (d > 0.2 and 0.5 <= lat <= 6.0) else 0.0
+
+    if ignore_bsd:
+      self.rear_ttc_history.clear()
+      self.rear_closing_speed = 0.0
+      self.rear_ttc_s = float("inf")
+      self.rear_ttc_approaching = False
+      self.rear_ttc_hold_counter = 0
+      return
+
+    if d <= 0.2 or d >= SIDE_REAR_FAR_MIN_DIST:
+      self.rear_ttc_history.clear()
+      self.rear_closing_speed = 0.0
+      self.rear_ttc_s = float("inf")
+      self.rear_ttc_approaching = False
+      self.rear_ttc_hold_counter = max(0, self.rear_ttc_hold_counter - 1)
+      return
+
+    # Measured rear distance (0.2 < d < 24.85 m): handoff bridge when entering from saturated far-rear
+    # so there is no brief unguarded window while the 6-frame velocity estimator warms up.
+    if was_rear_far_approaching and d >= SIDE_REAR_FAR_RECEDE_MIN_DIST and not self.rear_ttc_history:
+      self.rear_ttc_hold_counter = max(self.rear_ttc_hold_counter, round(SIDE_REAR_TTC_HANDOFF_SEC / DT_MDL))
+
+    if self.rear_ttc_history and abs(d - self.rear_ttc_history[-1]) >= SIDE_REAR_TTC_MAX_STEP:
+      self.rear_ttc_history.clear()
+    self.rear_ttc_history.append(d)
+
+    n = len(self.rear_ttc_history)
+    if n < SIDE_REAR_TTC_MIN_SAMPLES:
+      self.rear_closing_speed = 0.0
+      self.rear_ttc_s = float("inf")
+      self.rear_ttc_approaching = False
+      self.rear_ttc_hold_counter = max(0, self.rear_ttc_hold_counter - 1)
+      return
+
+    # Ordinary least-squares slope dd/dt over evenly spaced DT_MDL frames.
+    k_mean = 0.5 * (n - 1)
+    d_mean = sum(self.rear_ttc_history) / n
+    num = sum((k - k_mean) * (dk - d_mean) for k, dk in enumerate(self.rear_ttc_history))
+    den = DT_MDL * sum((k - k_mean) ** 2 for k in range(n))
+    slope = num / den if den > 0.0 else 0.0
+    closing = max(0.0, -slope)
+    self.rear_closing_speed = closing
+    self.rear_ttc_s = (d / closing) if closing > 0.2 else float("inf")
+
+    in_adj_lane = (self.rear_lat_dist_m <= 0.0) or (self.rear_lat_dist_m <= SIDE_REAR_TTC_MAX_LAT_M)
+    ttc_thresh = SIDE_REAR_TTC_HIGH_SPEED_SEC if v_ego >= SIDE_REAR_TTC_HIGH_SPEED_MPS else SIDE_REAR_TTC_BASE_SEC
+    if in_adj_lane and closing >= SIDE_REAR_TTC_MIN_CLOSING_MPS and self.rear_ttc_s < ttc_thresh:
+      self.rear_ttc_approaching = True
+      self.rear_ttc_hold_counter = round(SIDE_REAR_TTC_HOLD_SEC / DT_MDL)
+    else:
+      self.rear_ttc_approaching = False
+      if slope > 0.5:
+        self.rear_ttc_hold_counter = 0
+      else:
+        self.rear_ttc_hold_counter = max(0, self.rear_ttc_hold_counter - 1)
+
+  def _update_rear_far(self, raw_rear_dist: float, ignore_bsd: bool):
+    d = float(raw_rear_dist) if isinstance(raw_rear_dist, (int, float)) and math.isfinite(raw_rear_dist) else 0.0
+    if ignore_bsd:
+      self.rear_far_last_dist = d
+      self.rear_far_prev_delta = 0.0
+      self.rear_far_receded_out = False
+      self.rear_far_recede_grace_counter = 0
+      self.rear_far_approaching = False
+      self.rear_far_hold_counter = 0
+      return
+
+    if d <= 0.0:
+      if self.rear_far_receded_out:
+        self.rear_far_recede_grace_counter = round(SIDE_REAR_FAR_RECEDE_GRACE_SEC / DT_MDL)
+      else:
+        self.rear_far_recede_grace_counter = max(0, self.rear_far_recede_grace_counter - 1)
+      self.rear_far_receded_out = False
+      self.rear_far_approaching = False
+      self.rear_far_hold_counter = max(0, self.rear_far_hold_counter - 1)
+      self.rear_far_prev_delta = 0.0
+    elif d < SIDE_REAR_FAR_MIN_DIST:
+      if 0.0 < self.rear_far_last_dist < SIDE_REAR_FAR_MIN_DIST:
+        self.rear_far_prev_delta = d - self.rear_far_last_dist
+      else:
+        self.rear_far_prev_delta = 0.0
+      self.rear_far_receded_out = False
+      self.rear_far_recede_grace_counter = 0
+      self.rear_far_approaching = False
+      self.rear_far_hold_counter = 0
+    else:
+      # Saturated far-rear detection (>= 24.9 m, physically ~25-90 m behind).
+      if self.rear_far_last_dist < SIDE_REAR_FAR_MIN_DIST:
+        smoothly_receded = (
+          SIDE_REAR_FAR_RECEDE_MIN_DIST <= self.rear_far_last_dist < SIDE_REAR_FAR_MIN_DIST
+          and self.rear_far_prev_delta >= -0.05
+        )
+        grace_receded = (self.rear_far_last_dist <= 0.0 and self.rear_far_recede_grace_counter > 0)
+        self.rear_far_receded_out = smoothly_receded or grace_receded
+      self.rear_far_recede_grace_counter = 0
+      if self.rear_far_receded_out:
+        self.rear_far_approaching = False
+        self.rear_far_hold_counter = 0
+      else:
+        self.rear_far_approaching = True
+        self.rear_far_hold_counter = round(SIDE_REAR_FAR_HOLD_SEC / DT_MDL)
+
+    self.rear_far_last_dist = d
+
+  @staticmethod
+  def rear_release_distance(front_dist: float, rear_dist: float, vision_blindspot: bool) -> float:
+    # carstate.*Blindspot also carries the front-corner block (0..7 m, a car beside us) and the vision BSD; the
+    # rear-distance release only answers for a car behind, so it stays off while either of those is set
+    return 0.0 if (0.0 < front_dist < 7.0 or vision_blindspot) else rear_dist
+
+  def _bsd_rear_receding(self, rear_dist: float) -> bool:
+    h = self.bsd_rear_dist_history
+    h.append(float(rear_dist))
+    # 1109 seg100 (11-12 replay): 3.8 m -> 18.8 m in one frame, then 0.5 s continuous -> released while the near car
+    # (now hidden behind the farther one on the single-object display) may still be there
+    # compare with the last reported distance, so a 0 frame between the near and the far object does not hide the jump
+    last = self.bsd_rear_last_valid
+    if h[-1] > 0.0:
+      self.bsd_rear_last_valid = h[-1]
+    if 0.0 < last < SIDE_BSD_REAR_MIN_DIST and h[-1] - last >= SIDE_BSD_REAR_MAX_STEP:
+      self.bsd_rear_jump_frames = round(SIDE_BSD_REAR_JUMP_HOLD_SEC / DT_MDL)
+    else:
+      self.bsd_rear_jump_frames = max(0, self.bsd_rear_jump_frames - 1)
+    return (
+      self.bsd_rear_jump_frames == 0
+      and len(h) == h.maxlen
+      and h[-1] >= SIDE_BSD_REAR_MIN_DIST
+      and all(0.0 < d < SIDE_BSD_REAR_MAX_DIST for d in h)
+      and all(abs(b - a) < SIDE_BSD_REAR_MAX_STEP for a, b in pairwise(h))
+      and (h[-1] - h[0]) / ((len(h) - 1) * DT_MDL) > SIDE_BSD_REAR_MIN_RATE
+    )
 
   def _reset_bsd_receding_track(self):
     self.bsd_receding_track_id = -1
@@ -284,9 +488,15 @@ class SideState:
     # geometric availability
     self.lane_change_available_geom = (self.lane_available or self.edge_available) and lane_line_info_lt_20
 
-    # Include BSD/object checks in final lane-change availability.
+    # Include BSD/object/far-rear checks in final lane-change availability.
     bsd_active = (self.bsd_hold_counter > 0) and (not ignore_bsd)
-    self.lane_change_available = self.lane_change_available_geom and (not self.side_object_detected) and (not bsd_active)
+    rear_far_active = (self.rear_far_blocked or self.rear_ttc_blocked) and (not ignore_bsd)
+    self.lane_change_available = (
+      self.lane_change_available_geom
+      and (not self.side_object_detected)
+      and (not bsd_active)
+      and (not rear_far_active)
+    )
     self.lane_change_available_released = self.lane_change_available and not self.lane_change_available_last
 
   def update_triggers(self):

@@ -19,7 +19,7 @@ if sys.platform == "win32":
   params_module.Params = object
   sys.modules.setdefault("openpilot.common.params", params_module)
 
-from opendbc.car.hyundai.values import HyundaiFlags
+from opendbc.car.hyundai.values import CAR, HyundaiFlags
 import openpilot.selfdrive.controls.lib.longcontrol as longcontrol_module
 from openpilot.selfdrive.controls.lib.longcontrol import (
   HYUNDAI_LONGITUDINAL_KF,
@@ -72,6 +72,7 @@ def make_control(*, hyundai, params):
   control.hyundai_fixed_longitudinal_tuning = hyundai
   control.pid = SimpleNamespace(_k_p=([0.0], [9.0]), _k_i=([0.0], [9.0]), k_f=9.0)
   control.CP = SimpleNamespace(
+    brand="hyundai" if hyundai else "mock",
     longitudinalTuning=SimpleNamespace(kpBP=[0.0], kiBP=[0.0]),
   )
   control.params = params
@@ -222,3 +223,86 @@ def test_other_brands_keep_adjustable_single_point_tuning():
   assert control.pid._k_p == ([0.0], [0.85])
   assert control.pid._k_i == ([0.0], [0.025])
   assert control.pid.k_f == 1.2
+
+
+def ray_cp():
+  cp = make_cp()
+  cp.carFingerprint = CAR.KIA_RAY_EV
+  cp.flags = HyundaiFlags.CC_ONLY_CAR | HyundaiFlags.PEDAL_INTERCEPTOR
+  return cp
+
+
+def test_ray_pedal_uses_saved_speed_pid_from_first_frame_and_refresh(monkeypatch):
+  params = DictParams({"StoppingAccel": -50, "LongTuningKpV": 85, "LongTuningKiV": 50, "LongTuningKf": 120})
+  monkeypatch.setattr(longcontrol_module, "Params", lambda: params)
+  control = LongControl(ray_cp())
+  assert not control.hyundai_fixed_longitudinal_tuning
+  assert not control.use_accel_pid
+  assert (control.pid.k_p, control.pid.k_i, control.pid.k_f) == (.85, .05, 1.2)
+  cs = SimpleNamespace(softHoldActive=0, vEgo=10., aEgo=7., brakePressed=False,
+                       cruiseState=SimpleNamespace(standstill=False))
+  plan = SimpleNamespace(aTarget=.2, vTargetNow=9.8, jTargetNow=0., shouldStop=False)
+  radar = SimpleNamespace(leadOne=SimpleNamespace(status=False))
+  output, _, _ = control.update(True, cs, plan, (-3.5, 2.), 0., radar)
+  assert control.pid.p == pytest.approx(-.17)
+  assert control.pid.i == pytest.approx(-.0001)
+  assert control.pid.f == pytest.approx(.24)
+  assert output == pytest.approx(.0699)
+  params.values.update(LongTuningKpV=100, LongTuningKiV=100, LongTuningKf=100)
+  for _ in range(9):
+    control.update(True, cs, plan, (-3.5, 2.), 0., radar)
+  assert (control.pid.k_p, control.pid.k_i, control.pid.k_f) == (1., .1, 1.)
+  assert control.pid.i < -.001
+  control.update(False, cs, plan, (-3.5, 2.), 0., radar)
+  assert control.pid.i == 0.
+
+
+@pytest.mark.parametrize("fingerprint,flags,longitudinal", [
+  (CAR.KIA_RAY_EV, HyundaiFlags.CC_ONLY_CAR, True),
+  (CAR.KIA_RAY_EV, HyundaiFlags.PEDAL_INTERCEPTOR, True),
+  (CAR.KIA_RAY_EV, HyundaiFlags.CC_ONLY_CAR | HyundaiFlags.PEDAL_INTERCEPTOR, False),
+  (CAR.HYUNDAI_SONATA, HyundaiFlags.CC_ONLY_CAR | HyundaiFlags.PEDAL_INTERCEPTOR, True),
+  (CAR.HYUNDAI_CASPER_EV, HyundaiFlags.CAMERA_SCC, True),
+])
+def test_other_hyundai_configurations_keep_fixed_tuning(monkeypatch, fingerprint, flags, longitudinal):
+  monkeypatch.setattr(longcontrol_module, "Params", RejectingParams)
+  cp = make_cp()
+  cp.carFingerprint, cp.flags, cp.openpilotLongitudinalControl = fingerprint, flags, longitudinal
+  control = LongControl(cp)
+  assert control.hyundai_fixed_longitudinal_tuning
+  assert (control.pid.k_p, control.pid.k_i, control.pid.k_f) == (1., 0., 1.)
+
+@pytest.mark.parametrize("fingerprint, gap, path, radar_age, blocked", [
+  (CAR.KIA_EV4, 6.8, 0.2, 0.05, True),
+  (CAR.KIA_EV4, 23.0, 0.2, 0.05, False),
+  (CAR.KIA_EV4, 6.8, 3.1, 0.05, False),
+  (CAR.KIA_EV4, 6.8, 0.2, 0.30, False),
+  (CAR.HYUNDAI_SONATA, 6.8, 0.2, 0.05, False),
+])
+def test_gas_release_does_not_command_acceleration_into_close_lead(monkeypatch, fingerprint, gap, path, radar_age, blocked):
+  monkeypatch.setattr(longcontrol_module, "Params", RejectingParams)
+  cp = make_cp()
+  cp.carFingerprint = fingerprint
+  control = LongControl(cp)
+  cs, plan, radar = stop_inputs()
+  cs.vEgo = 106.9 / 3.6
+  cs.gasPressed = True
+  plan.shouldStop, plan.aTarget, plan.vTargetNow, plan.jTargetNow = False, .39, cs.vEgo, .7
+  radar.leadOne = SimpleNamespace(status=True, radar=True, dRel=gap, dPath=path, vRel=-.8)
+  limits = (-3.5, 2.)
+
+  assert control.update(False, cs, plan, limits, 0., radar)[0] == 0.
+  cs.gasPressed = False
+  expected = (0., 0., 0.) if blocked else (.39, .39, .7)
+  assert control.update(True, cs, plan, limits, 0., radar, radar_age=radar_age) == pytest.approx(expected)
+
+  plan.aTarget, plan.jTargetNow = -1.2, -0.9
+  assert control.update(True, cs, plan, limits, 0., radar, radar_age=radar_age) == pytest.approx((-1.2, -1.2, -.9))
+  if blocked:
+    plan.aTarget = .6
+    radar.leadOne.dRel = 16.0
+    assert control.update(True, cs, plan, limits, 0., radar)[0] == 0.  # above activation, below recovery headway
+    radar.leadOne.dRel = 22.0
+    for _ in range(longcontrol_module.GAS_RELEASE_CLEAR_FRAMES - 1):
+      assert control.update(True, cs, plan, limits, 0., radar)[0] == 0.
+    assert control.update(True, cs, plan, limits, 0., radar)[0] == pytest.approx(.6)

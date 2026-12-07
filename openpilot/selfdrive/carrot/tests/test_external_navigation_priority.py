@@ -37,12 +37,13 @@ def navigation_update(monkeypatch):
   monkeypatch.setattr(serv, "_update_carrot_navi", lambda _sm: False)
   monkeypatch.setattr(serv, "_update_gps", lambda *_args: 0.)
   monkeypatch.setattr(serv, "update_nav_instruction", lambda _sm: None)
-  monkeypatch.setattr(serv, "update_auto_turn", lambda *_args: (250., "none", 250., 0.))
+  monkeypatch.setattr(serv, "update_auto_turn", lambda *_args, **_kwargs: (250., "none", 250., 0.))
   CS = _car_state(speed_limit=0, distance=0, v_ego=22 / 3.6)
   CS.vehicleNaviActive = CS.vehicleNaviAvailable = True
 
   class SubMaster(dict):
     alive = {"carState": True, "selfdriveState": True, "navInstruction": False}
+    valid = alive.copy()
 
   sm = SubMaster(carState=CS, selfdriveState=SimpleNamespace(distanceTraveled=0.))
   sent = {}
@@ -171,6 +172,26 @@ def test_uploaded_bump_distance_mismatch_uses_external_release_point(navigation_
   assert (result.desiredSource, result.desiredSpeed) == ("road", 200)
   assert result.leftSec == 0
   assert not result.vehicleNaviActive
+
+
+@pytest.mark.parametrize("bump_source", ("hda_bump", "bump"))
+def test_bump_target_resumes_on_pedal_release_and_ends_at_configured_distance(navigation_update, bump_source):
+  serv, CS, update = navigation_update
+  CS.vEgo = 43 / 3.6
+  CS.speedBumpDistance = 25
+  if bump_source == "bump":
+    serv.active_count, serv.active_sdi_count = 80, 200
+    serv.xSpdType, serv.xSpdLimit, serv.xSpdDist = 22, 22, 25
+
+  assert update().desiredSource == bump_source
+  CS.gasPressed = True
+  assert update().desiredSource == "gas"
+
+  CS.gasPressed = False
+  result = update()
+  assert (result.desiredSource, result.desiredSpeed) == (bump_source, 22)
+  CS.speedBumpDistance = serv.xSpdDist = 5.5
+  assert update().desiredSource == "road"
 
 
 def test_connected_external_camera_wins_over_closer_stock_bump(navigation_update):

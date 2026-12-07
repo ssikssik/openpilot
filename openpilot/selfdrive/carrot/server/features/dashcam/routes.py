@@ -10,6 +10,8 @@ from aiohttp import web
 from openpilot.selfdrive.carrot.web_upload import check_web_upload_health, create_web_upload_session
 
 from ...config import DASHCAM_ROOT
+from openpilot.selfdrive.carrot import drive_upload
+
 from . import upload, upload_jobs
 from .catalog import (
   build_routes,
@@ -451,6 +453,8 @@ async def api_dashcam_download(request: web.Request) -> web.StreamResponse:
   segment_path = segment_dir(segment)
   allowed = {
     "qcamera": ("qcamera.ts", "qcamera.mp4"),
+    "fcamera": ("fcamera.hevc",),  # full-res road / wide road, only recorded with RecordRoadCam >= 1 / 2
+    "ecamera": ("ecamera.hevc",),
     "rlog": ("rlog.zst", "rlog.bz2", "rlog"),
     "qlog": ("qlog.zst", "qlog.bz2", "qlog"),
   }
@@ -535,6 +539,11 @@ async def api_dashcam_upload_test(request: web.Request) -> web.Response:
     return web.json_response({"ok": False, "error": str(e)}, status=500)
 
 
+async def api_dashcam_upload_drive(request: web.Request) -> web.Response:
+  # whether Google Drive is configured; the credentials themselves never leave the device
+  return web.json_response({"configured": drive_upload.is_configured()})
+
+
 async def api_dashcam_upload_job(request: web.Request) -> web.Response:
   job_id = (request.query.get("id") or request.match_info.get("job_id") or "").strip()
   if not job_id:
@@ -596,5 +605,6 @@ def register(app: web.Application) -> None:
   app.router.add_post("/api/dashcam/upload/test", api_dashcam_upload_test)
   app.router.add_post("/api/dashcam/upload/start", api_dashcam_upload_start)
   app.router.add_get("/api/dashcam/upload/job", api_dashcam_upload_job)
+  app.router.add_get("/api/dashcam/upload/drive", api_dashcam_upload_drive)
   app.router.add_post("/api/dashcam/upload/cancel", api_dashcam_upload_cancel)
   app.router.add_post("/api/dashcam/upload", api_dashcam_upload)

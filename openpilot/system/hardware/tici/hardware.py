@@ -8,6 +8,7 @@ from functools import cached_property, lru_cache
 from pathlib import Path
 
 from openpilot.cereal import log
+from openpilot.common.reboot import reboot_device
 from openpilot.common.utils import sudo_read, sudo_write
 from openpilot.common.gpio import gpio_set, gpio_init, get_irqs_for_action
 from openpilot.system.hardware.base import HardwareBase, LPABase, ThermalConfig, ThermalZone
@@ -17,6 +18,10 @@ from openpilot.system.hardware.tici.pins import GPIO
 from openpilot.system.hardware.tici.amplifier import Amplifier
 
 MODEM_STATE_PATH = "/dev/shm/modem"
+CPU_THERMAL_CAP_KHZ = "1689600"
+CPU_BIG_MAX_KHZ = 2323200  # ~2.3 GHz sweet spot for SDM845 big cluster (policy4)
+GPU_UNLOCK_PWRLEVEL = "0"       # 710 MHz
+GPU_THERMAL_CAP_PWRLEVEL = "1"  # 596 MHz (stock cap)
 
 NetworkType = log.DeviceState.NetworkType
 NetworkStrength = log.DeviceState.NetworkStrength
@@ -72,7 +77,64 @@ class Tici(HardwareBase):
       return None
     return Amplifier()
 
+  def _get_qmi_modem_state(self) -> dict:
+    import dbus
+
+    service = "org.freedesktop.ModemManager1"
+    modem_interface = service + ".Modem"
+    bus = dbus.SystemBus()
+    manager = bus.get_object(service, "/org/freedesktop/ModemManager1", introspect=False)
+    objects = dbus.Interface(manager, "org.freedesktop.DBus.ObjectManager").GetManagedObjects(timeout=0.5)
+    modem = next((interfaces for interfaces in objects.values() if modem_interface in interfaces), {})
+    if not modem:
+      return {}
+
+    props = modem[modem_interface]
+    cellular = modem.get(modem_interface + ".Modem3gpp", {})
+    sim_path = props.get("Sim", "/")
+    state = int(props.get("State", 0))
+    access = int(props.get("AccessTechnologies", 0))
+    # ModemManager MMModemAccessTechnology bit flags.
+    network = "lte" if access & (1 << 14) else "utran" if access & 0x3e0 else "gsm" if access & 0x1e else ""
+    result = {
+      "connected": state == 11,
+      "state": {-1: "FAILED", 0: "UNKNOWN", 1: "INITIALIZING", 2: "LOCKED", 3: "DISABLED", 4: "DISABLING",
+                5: "ENABLING", 6: "ENABLED", 7: "SEARCHING", 8: "REGISTERED", 9: "DISCONNECTING",
+                10: "CONNECTING", 11: "CONNECTED"}.get(state, "UNKNOWN"),
+      "network_type": network,
+      "operator": str(cellular.get("OperatorName", "")),
+      "signal_quality": int(props.get("SignalQuality", (0, False))[0]),
+      "imei": str(props.get("EquipmentIdentifier", "")),
+      "modem_version": str(props.get("Revision", "")),
+      "sim_state": "ABSENT",
+    }
+    if sim_path != "/":
+      # A present SIM can still require a PIN/PUK, even when its properties are readable.
+      result["sim_state"] = {0: "UNKNOWN", 1: "READY", 2: "SIM PIN", 3: "SIM PIN2", 4: "SIM PUK", 5: "SIM PUK2"}.get(
+        int(props.get("UnlockRequired", 0)), "LOCKED")
+      try:
+        sim = bus.get_object(service, sim_path, introspect=False)
+        sim_props = dbus.Interface(sim, "org.freedesktop.DBus.Properties").GetAll(service + ".Sim", timeout=0.5)
+        result.update(iccid=str(sim_props.get("SimIdentifier", "")),
+                      mcc_mnc=str(sim_props.get("OperatorIdentifier", "")))
+      except dbus.DBusException:
+        result["sim_state"] = "UNKNOWN"
+    for counter in ("tx_bytes", "rx_bytes"):
+      try:
+        result[counter] = int(Path("/sys/class/net/wwan0/statistics", counter).read_text())
+      except OSError:
+        pass
+    return result
+
   def get_modem_state(self) -> dict:
+    if self.get_device_type() == "tici":
+      import dbus
+
+      try:
+        return self._get_qmi_modem_state()
+      except dbus.DBusException:
+        return {}
+
     try:
       with open(MODEM_STATE_PATH) as f:
         return json.load(f)
@@ -87,7 +149,7 @@ class Tici(HardwareBase):
     return get_device_type()
 
   def reboot(self, reason=None):
-    subprocess.check_output(["sudo", "reboot"])
+    reboot_device()
 
   def uninstall(self):
     Path("/data/__system_reset__").touch()
@@ -322,8 +384,10 @@ class Tici(HardwareBase):
       gov = 'ondemand' if powersave_enabled else 'performance'
       sudo_write(gov, f'/sys/devices/system/cpu/cpufreq/policy{n}/scaling_governor')
       if not powersave_enabled:
-        # cap max core freq to 1689 Mhz
-        sudo_write('1689600', f'/sys/devices/system/cpu/cpufreq/policy{n}/scaling_max_freq')
+        self._apply_cpu_max_freq(n, capped=False)
+
+    if not powersave_enabled:
+      self._apply_gpu_pwrlevel(capped=False)
 
     # *** IRQ config ***
 
@@ -334,6 +398,50 @@ class Tici(HardwareBase):
     camera_irqs = ("a5", "cci", "cpas_camnoc", "cpas-cdm", "csid", "ife", "csid-lite", "ife-lite")
     for n in camera_irqs:
       affine_irq(6, n)
+
+  def _read_cpuinfo_max_freq(self, policy: str) -> str | None:
+    try:
+      val = sudo_read(f'/sys/devices/system/cpu/cpufreq/policy{policy}/cpuinfo_max_freq').strip()
+      return val if val.isdigit() else None
+    except Exception:
+      return None
+
+  def _read_cpu_target_freq(self, policy: str, max_khz: int | None = None) -> str | None:
+    if max_khz is not None:
+      try:
+        avail = [int(x) for x in sudo_read(f'/sys/devices/system/cpu/cpufreq/policy{policy}/scaling_available_frequencies').split() if x.isdigit()]
+        eligible = [f for f in avail if f <= max_khz]
+        if eligible:
+          return str(max(eligible))
+      except Exception:
+        pass
+    hw_max = self._read_cpuinfo_max_freq(policy)
+    if hw_max is not None:
+      return str(min(int(hw_max), max_khz)) if max_khz is not None else hw_max
+    return str(max_khz) if max_khz is not None else None
+
+  def _apply_cpu_max_freq(self, policy: str, capped: bool) -> None:
+    if capped:
+      freq = CPU_THERMAL_CAP_KHZ
+    else:
+      freq = self._read_cpu_target_freq(policy, CPU_BIG_MAX_KHZ if policy == '4' else None)
+    if freq:
+      sudo_write(freq, f'/sys/devices/system/cpu/cpufreq/policy{policy}/scaling_max_freq')
+
+  def _apply_gpu_pwrlevel(self, capped: bool) -> None:
+    # kgsl enforces min_pwrlevel <= max_pwrlevel on every write:
+    # lowering (1 -> 0) must lower min first; raising (0 -> 1) must raise max first.
+    if capped:
+      sudo_write(GPU_THERMAL_CAP_PWRLEVEL, "/sys/class/kgsl/kgsl-3d0/max_pwrlevel")
+      sudo_write(GPU_THERMAL_CAP_PWRLEVEL, "/sys/class/kgsl/kgsl-3d0/min_pwrlevel")
+    else:
+      sudo_write(GPU_UNLOCK_PWRLEVEL, "/sys/class/kgsl/kgsl-3d0/min_pwrlevel")
+      sudo_write(GPU_UNLOCK_PWRLEVEL, "/sys/class/kgsl/kgsl-3d0/max_pwrlevel")
+
+  def set_cpu_thermal_cap(self, capped: bool) -> None:
+    for n in ('0', '4'):
+      self._apply_cpu_max_freq(n, capped)
+    self._apply_gpu_pwrlevel(capped)
 
   def get_gpu_usage_percent(self):
     try:
@@ -367,8 +475,7 @@ class Tici(HardwareBase):
     # https://github.com/commaai/agnos-kernel-sdm845/blob/master/arch/arm64/boot/dts/qcom/sdm845-gpu.dtsi#L216
     affine_irq(5, "fts_ts")    # touch
     affine_irq(5, "msm_drm")   # display
-    sudo_write("1", "/sys/class/kgsl/kgsl-3d0/min_pwrlevel")
-    sudo_write("1", "/sys/class/kgsl/kgsl-3d0/max_pwrlevel")
+    self._apply_gpu_pwrlevel(capped=False)
     sudo_write("1", "/sys/class/kgsl/kgsl-3d0/force_bus_on")
     sudo_write("1", "/sys/class/kgsl/kgsl-3d0/force_clk_on")
     sudo_write("1", "/sys/class/kgsl/kgsl-3d0/force_rail_on")

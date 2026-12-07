@@ -37,6 +37,12 @@ class MiciMainLayout(Scroller):
     self._show_plot_mode = 0
     self._in_plot_mode = False
 
+    # 로봇 페이스 UI (ej): 토글이 켜지면 얼굴 화면을 보여준다 (onroad·offroad 모두).
+    # 콤마4(mici)는 BIG_UI MainLayout이 아니라 이 MiciMainLayout을 쓰므로
+    # 얼굴 연동이 여기에도 필요하다 (없으면 토글을 켜도 얼굴이 안 뜬다).
+    # 알림은 mici용 AlertRenderer로 그린다 (폰트·아이콘이 작은 화면용).
+    self._robot_face = RobotFaceView(alert_renderer_cls=MiciAlertRenderer)
+
     # Initialize widget rects
     for widget in (self._home_layout, self._settings_layout, self._alerts_layout, self._onroad_layout, self._debug_layout):
       # TODO: set parent rect and use it if never passed rect from render (like in Scroller)

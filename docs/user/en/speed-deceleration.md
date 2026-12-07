@@ -20,9 +20,17 @@ separate work.
 > [!NOTE]
 > This is the canonical English user guide maintained with the `carrot-wip` code. When user-visible behavior changes, update this document together with the related code and tests.
 
-This page explains all **23 speed and deceleration settings** in the current code: event targets, deceleration distance, stock-navigation CAN, road-limit adjustment, speed bumps, curve/route/model speed, and traffic-light stop adjustment.
+This page explains all **speed and deceleration settings** in the current code: event targets, deceleration distance, stock-navigation CAN, road-limit adjustment, speed bumps, curve/route/model speed, and traffic-light stop adjustment.
 
-Change them in **Carrot Web → Settings → Driving control → Speed and deceleration**.
+Shared camera and speed bump settings are under **Settings → Driving → Speed & Decel**. Carrot navigation ATC settings are under **Settings → Driving → Steering**. The first switch in the **Stock Navi (vNAVI)** card selects dedicated vNAVI ATC values when on and Carrot navigation ATC values when off.
+
+### Speed and distance units
+
+Turn off **Use Metric System (IsMetric)** in Device settings to show speed settings, presets, defaults, popular values and change history in mph. Distance settings use ft, or mi for settings with a longer distance range. Numeric entry and +/− adjustments use the displayed unit. Examples explicitly labeled km/h, cm or m in descriptions retain those reference units.
+
+Existing saved values and profiles are not migrated. Settings already interpreted in the selected speed unit, including cruise presets and button increments, keep their numeric values with the correct label. Settings stored in fixed km/h, cm or m are converted in the editor; entries are rounded to the existing integer storage precision and the resulting value is shown. Confirming an unchanged entry does not rewrite it.
+
+Holding cruise +/− moves to the next/previous 10 km/h boundary in metric mode or 10 mph boundary in imperial mode. Existing acceleration, minimum/maximum speed and section-control relock conditions still apply.
 
 > [!CAUTION]
 > These settings can affect desired speed and the deceleration plan. Route, speed-limit, distance, and model inputs can be missing, late, or incorrect. The driver must always monitor the road and intervene immediately.
@@ -312,6 +320,10 @@ Slow or invalid model predictions and isolated yaw-rate spikes are excluded. Lat
 
 The relationship is approximately inverse-square-root: changing 100% to 120% produces about `1 / √1.2`, or 91% of the previous calculated speed. Raise it one step if curves are too fast; lower it if they are too slow.
 
+### `AutoCurveSpeedResponse`
+
+Response time reserved before the remaining distance to a curve. Units of 0.1 s, default 10 (1.0 s), range 5–30. Higher values lower the approach ceiling earlier for the same curve, so slowing starts sooner; the curve target itself is unchanged. The planner follows a lowered ceiling over 2–3 s, so if slowing starts only just before ramps (EV4, 2026-11-17), start testing at 20. In log replay, 20 moved the start of slowing about 0.7–0.9 s earlier on fast ramp entries, with at most 0.06% unnecessary ceiling drops on highway straights and gentle curves. Not yet road-validated.
+
 ### `AutoCurveSpeedLowerLimit`
 
 This floor applies to vision-curve and route-turn candidates. For vision curves, it applies to the curve target before remaining distance determines the current approach ceiling. Raising it prevents those sources from selecting a lower speed, which can leave insufficient slowing for a sharp curve. It is not an automatically safe minimum.
@@ -349,6 +361,8 @@ The route speed comes from the curvature of that path resampled every 2m with it
     route-turn candidate = route speed × factor / 100
 
 80% lowers the received value; 100% keeps it; 120% raises it. `AutoCurveSpeedLowerLimit` is then applied as the floor. Valid supported route-speed input is required.
+
+Route speed resamples the navigation route at 10 m and measures curvature over a 40 m chord. A 40 m chord flattens tight ramps of about 50 m radius (an EV4 45 m ramp read as 48 km/h on 2026-11-17), so the median of three 20 m readings at the same point is used when it is tighter in the same direction. The median rejects a single kinked route point; gentle curves and straights are unchanged. In log replay that ramp's route speed fell to 35–39 km/h (with `AutoNaviSpeedDecelRate` 80 and factor 100), with no unnecessary slowing at 397 route-active points above 40 km/h. Not yet checked with highway route data.
 
 ### `ApplyModelSpeed`
 

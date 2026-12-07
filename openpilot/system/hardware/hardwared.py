@@ -3,6 +3,7 @@ import fcntl
 import os
 import queue
 import struct
+import subprocess
 import threading
 import time
 from collections import OrderedDict, namedtuple
@@ -19,6 +20,7 @@ from openpilot.common.params import Params
 from openpilot.common.realtime import DT_HW
 from openpilot.selfdrive.selfdrived.alertmanager import set_offroad_alert
 from openpilot.system.hardware import HARDWARE, TICI, AGNOS, PC
+from openpilot.system.hardware.base import next_cpu_thermal_cap
 from openpilot.system.loggerd.config import get_available_percent
 from openpilot.system.statsd import statlog
 from openpilot.common.swaglog import cloudlog
@@ -105,6 +107,7 @@ def hw_state_thread(end_event, hw_queue):
   prev_hw_state = None
 
   modem_version = None
+  modem_missing_count = 0
 
   while not end_event.is_set():
     # these are expensive calls. update every 10s
@@ -121,6 +124,11 @@ def hw_state_thread(end_event, hw_queue):
 
           if modem_version is not None:
             cloudlog.event("modem version", version=modem_version)
+          elif TICI and HARDWARE.get_device_type() == "tici":
+            modem_missing_count += 1
+            if modem_missing_count == 4:
+              cloudlog.event("restarting ModemManager")
+              subprocess.run(["sudo", "-n", "systemctl", "restart", "--no-block", "ModemManager"], timeout=5, check=True)
 
         tx, rx = HARDWARE.get_modem_data_usage()
 
@@ -206,6 +214,7 @@ def hardware_thread(end_event, hw_queue) -> None:
   in_car = False
   engaged_prev = False
   pwrsave = False
+  cpu_thermal_cap = False
   offroad_cycle_count = 0
 
   params = Params()
@@ -363,13 +372,25 @@ def hardware_thread(end_event, hw_queue) -> None:
       except Exception:
         pass
 
-    # Tesla vehicles can keep CAN powered while parked, so keep the device awake.
+    # Tesla vehicles can keep CAN powered while parked, so keep the device awake
+    # without keeping onroad-only processes running after ignition drops.
     cp_cache.update(params)
     tesla_no_sleep = cp_cache.is_tesla
 
     should_pwrsave = (not tesla_no_sleep) and not onroad_conditions["ignition"] and msg.deviceState.screenBrightnessPercent < 1e-3
     if should_pwrsave != pwrsave or (count == 0):
       HARDWARE.set_power_save(should_pwrsave)
+      if not should_pwrsave:
+        cpu_thermal_cap = next_cpu_thermal_cap(False, all_comp_temp, thermal_status)
+        if cpu_thermal_cap:
+          HARDWARE.set_cpu_thermal_cap(True)
+    elif not should_pwrsave:
+      new_cap = next_cpu_thermal_cap(cpu_thermal_cap, all_comp_temp, thermal_status)
+      if new_cap != cpu_thermal_cap:
+        HARDWARE.set_cpu_thermal_cap(new_cap)
+        cloudlog.warning(f"CPU/GPU freq {'capped (1.69GHz/596MHz)' if new_cap else 'unlocked (big 2.3GHz/GPU 710MHz)'} "
+                         f"(temp={all_comp_temp:.1f}C, thermal={thermal_status})")
+        cpu_thermal_cap = new_cap
     pwrsave = should_pwrsave
 
     if should_start:
@@ -391,10 +412,6 @@ def hardware_thread(end_event, hw_queue) -> None:
       started_ts = None
       if off_ts is None:
         off_ts = time.monotonic()
-
-    # Keep onroad processes alive on Tesla even when parked.
-    if tesla_no_sleep and started_ts is None and started_seen:
-      started_ts = time.monotonic()
 
     # Offroad power monitoring
     voltage = None if peripheralState.pandaType == log.PandaState.PandaType.unknown else peripheralState.voltage

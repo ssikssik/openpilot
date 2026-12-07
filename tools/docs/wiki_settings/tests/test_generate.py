@@ -99,7 +99,15 @@ class WikiSettingsGeneratorTest(unittest.TestCase):
     self.assertIn("SignalAssistMode", result.index["settings"])
     self.assertIn("CruiseCoastingPercent", result.index["settings"])
     self.assertIn("RadarTrackFlip", result.index["settings"])
-    for retired in ("ClusterHudPriority", "ClusterHudCoreMode", "ClusterHudLiveFps", "CanfdStopRetry"):
+    self.assertIn("DriverMonitoringEnabled", result.index["settings"])
+    self.assertNotIn("DriverMonitoringSessionDisabled", result.index["settings"])
+    self.assertIn("DriverMonitoringMode", result.index["settings"])
+    self.assertIn("CarrotVisionEnabled", result.index["settings"])
+    for added in ("VehicleNaviCurveControl", "VehicleNaviCurveMppControl", "VehicleNaviRampCurveControl",
+                  "VehicleNaviCurveSpeedFactor", "VehicleNaviCurveCtrlEnd", "VehicleNaviJunctionAssist"):
+      self.assertIn(added, result.index["settings"])
+    for retired in ("ClusterHudPriority", "ClusterHudCoreMode", "ClusterHudLiveFps", "CanfdStopRetry", "DisableDM",
+                    "CarrotYouTubeLive", "CarrotYouTubeQuality", "CarrotYouTubeTimestamp"):
       self.assertNotIn(retired, result.index["settings"])
     self.assertEqual(result.index["review"], {"current": 0, "needs_review": 212})
     self.assertEqual(result.index["locales"], ["ko", "en", "zh"])
