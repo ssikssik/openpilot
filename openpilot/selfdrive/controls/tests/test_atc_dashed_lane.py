@@ -4,7 +4,6 @@ import pytest
 
 from openpilot.cereal import car, log
 from openpilot.selfdrive.controls.lib.desire_helper import DesireHelper
-from openpilot.selfdrive.controls.lib.desire_lib.fork_cancel import ForkCancel
 
 LCS = log.LaneChangeState
 
@@ -393,18 +392,34 @@ def test_oem_blindspot_vetoes_automatic_atc(drive):
   assert drive.step(10) == LCS.laneChangeStarting
 
 
-def test_ev4_same_fork_waits_after_countersteer(drive):
-  drive.h.fork_cancel = ForkCancel()
-  drive.nav.xTurnInfo, drive.nav.xDistToTurn = 4, 310
-  drive.cs.steeringPressed, drive.cs.steeringTorque = True, 420
-  assert drive.step() == LCS.off
-  drive.cs.steeringPressed, drive.cs.steeringTorque = False, 0
-  drive.cs.rightLaneLine = 10
-  assert drive.step(30) == LCS.off
-  # An unverified car-state update must not promote the lamp to driver input.
-  drive.cs.rightBlinker = True
-  assert drive.step(10) == LCS.off
-  drive.cs.rightBlinker = False
-  drive.nav.xDistToTurn = 1500
-  drive.step(20)
-  assert drive.h.fork_cancel.side == 0
+@pytest.mark.parametrize('side', ['left', 'right'])
+@pytest.mark.parametrize('fault', ['stale_inputs', 'can_invalid', 'stale_line', 'unknown_line', 'front', 'rear', 'radar_fault'])
+def test_pre_lane_both_sides_require_full_admission(drive, side, fault):
+  drive.h.atcPreLaneChange = True
+  drive.cs.vehicleNaviControlledAccessRoad = True
+  drive.nav.atcType, drive.nav.xDistToTurn = f'fork {side} prepare', 1500
+  setattr(drive.cs, side + 'LaneLine', 15)
+  if fault == 'stale_inputs':
+    drive.valid = False
+  elif fault == 'can_invalid':
+    drive.cs.canValid = False
+  elif fault == 'stale_line':
+    drive.stale_line = True
+  elif fault == 'unknown_line':
+    setattr(drive.cs, side + 'LaneLine', 0)
+  elif fault == 'front':
+    setattr(drive.radar, 'leadsLeft' if side == 'left' else 'leadsRight', [{'status': True, 'dRel': 3., 'vRel': 0.}])
+  elif fault == 'rear':
+    drive.cs.tbtRearInputsAvailable = False
+  else:
+    drive.radar.radarErrors.radarFault = True
+  assert drive.step(50) != LCS.laneChangeStarting
+
+
+@pytest.mark.parametrize('side', ['left', 'right'])
+def test_pre_lane_both_sides_start_after_confirmation(drive, side):
+  drive.h.atcPreLaneChange = True
+  drive.cs.vehicleNaviControlledAccessRoad = True
+  drive.nav.atcType, drive.nav.xDistToTurn = f'fork {side} prepare', 1500
+  setattr(drive.cs, side + 'LaneLine', 15)
+  assert drive.step(50) == LCS.laneChangeStarting

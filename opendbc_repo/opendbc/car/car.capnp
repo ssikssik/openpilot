@@ -321,7 +321,6 @@ struct CarState {
   vehicleNaviCurrentLane @138 :UInt8; # EV4 camera estimate, counted from the left; 0 unknown
   vehicleNaviLaneCount @139 :UInt8; # estimated number of lanes; 0 unknown
   vehicleNaviExitPoints @140 :List(VehicleNaviExitPoint); # raw stock-navi exit stubs (branch points) and exit tapers ahead
-  vehicleNaviTurnDistanceUnconfirmed @141 :Bool; # CarPlay city turn still carries the previous icon's raw distance
 
   struct VehicleNaviExitPoint {
     source @0 :UInt8; # 1 stub (0x09A/0x4B5 branch point), 2 taper (0x094 ptype 16 lane zone start)

@@ -12,7 +12,6 @@ from openpilot.selfdrive.controls.lib.desire_lib.boundary_indicator import Bound
 from openpilot.selfdrive.controls.lib.desire_lib.boundary_lane import MANUAL_INDICATOR_MIN_SPEED
 from openpilot.selfdrive.controls.lib.desire_lib.indicator_observer import ModelIndicator
 from openpilot.selfdrive.controls.lib.desire_lib.assistant_lane import AssistantLane
-from openpilot.selfdrive.controls.lib.desire_lib.fork_cancel import ForkCancel
 from openpilot.selfdrive.controls.lib.desire_lib.tesla_turn import TeslaTurnJourney
 
 from openpilot.selfdrive.controls.lib.desire_lib.constants import (
@@ -67,7 +66,6 @@ class DesireHelper:
     # Only a car whose carcontroller may kick the lamp (CanfdBlinkerKick: HyundaiSafetyFlags.CANFD_BLINKER_KICK, set by
     # modeld from CarParams) takes lamp ownership for it; every other car keeps the previous lamp interpretation.
     self.kick_supported = kick_supported
-    self.fork_cancel = ForkCancel() if fingerprint == "KIA_EV4" else None
     self.tbt_lane_signal = False
     self.manual_indicator_minimum = 0.
     self.frame = 0
@@ -557,7 +555,7 @@ class DesireHelper:
   # ─────────────────────────────────────────────
   def update(self, carstate, modeldata, lateral_active, lane_change_prob, carrotMan, radarState, *,
              indicator_valid=False, indicator_curvature=None, assistant_valid=False, turn_hold_allowed=False, turn_pose=None,
-             indicator_yaw_rate=None, atc_valid=False, commanded_lamps=0):
+             indicator_yaw_rate=None, atc_valid=False):
     self.frame += 1
     self._update_params_periodic()
     if self.boundary_indicator_supported:
@@ -618,12 +616,6 @@ class DesireHelper:
     stalk_press = (physical_stalk_press if self.kick_supported and getattr(carstate, 'turnSignalDriverValid', False)
                    else self.boundary_indicator.filter_lamp(physical_stalk_press))
     lever = getattr(carstate, "blinkerLever", 0)
-    if self.fork_cancel is not None:
-      self.fork_cancel.update(carrotMan, carstate, lateral_active, atc_valid, indicator_valid and carstate.canValid,
-                              physical_stalk_press, driver_st, commanded_lamps, time.monotonic())
-      if driver_st and driver_st in (self.fork_cancel.side, self.fork_cancel.tail):
-        driver_st = BLINKER_NONE
-        driver_enabled = driver_changed = False
     forced_turn = self.lever_forced_turn.update(lever, getattr(carstate, "blinkerLamp", 0))
     if self.lever_wait.update(self.laneChangeLeverWait, stalk_press, lever, driver_st, self.lane_change_state,
                               self.laneChangeDelay):
@@ -696,9 +688,6 @@ class DesireHelper:
       if side_state.lane_line_info_mod == 1:
         self.atc_solid_time[direction] = now
     atc_st, atc_enabled = self._update_atc_blinker(carrotMan, driver_st, remote, pre_lane_direction)
-    if (self.fork_cancel is not None and self.fork_cancel.side and atc_st == self.fork_cancel.side and
-        not self._auto_app_direction and self.carrot_lane_change_count == 0):
-      atc_st, atc_enabled = BLINKER_NONE, False
     # An unconfirmed lamp opposite to ATC cancels ATC but still needs driver torque to change lanes.
     confirmed_driver = bool(lever or physical_stalk_press or
                             (getattr(carstate, "turnSignalDriverValid", False) and
@@ -737,7 +726,11 @@ class DesireHelper:
     # Right ATC uses the same checks during optional pre-lane moves. Manual blinkers retain torque confirmation.
     right_atc_lane_change = ((atc_lane_change_only or self.atc_pre_lane_move) and blinker_state == BLINKER_RIGHT and
                              self.atc_type in ("fork right", "atc right", "fork right prepare", "atc right prepare"))
-    dashed_atc_lane_change = right_atc_lane_change or (city_direction != BLINKER_NONE and self.atc_pre_lane_move)
+    # Every newly enabled automatic move uses the full, sustained admission.
+    # In particular, left preparation must not bypass freshness/front-gap checks.
+    new_automatic_move = self.atc_pre_lane_move or (
+      atc_lane_change_only and blinker_state == BLINKER_LEFT and pre_lane_enabled)
+    dashed_atc_lane_change = right_atc_lane_change or new_automatic_move
     target_left = blinker_state == BLINKER_LEFT
     target_bsd = (getattr(carstate, 'leftBlindspot', True) if target_left else
                   getattr(carstate, 'rightBlindspot', True) or getattr(carstate, 'tbtRightRearBlocked', True))
@@ -973,6 +966,8 @@ class DesireHelper:
               if can_start and self.atc_pre_lane_move and not torque_applied:
                 can_start = (side.lane_line_info_mod in (0, 5) and self.lane_change_delay == 0 and
                              not getattr(carstate, "naviTunnel", False))
+              if can_start and new_automatic_move and not driver_enabled and not torque_applied:
+                can_start = atc_dashed_ready
               if can_start and (atc_lane_change_only or self.atc_pre_lane_move) and not driver_enabled and not torque_applied:
                 oem_bsd = getattr(carstate, "leftBlindspotOem" if target_left else "rightBlindspotOem", False)
                 can_start = (not earlier_exit and not oem_bsd and
@@ -1022,7 +1017,6 @@ class DesireHelper:
               self.next_lane_change = not (driver_enabled and self.queued_lane_change == blinker_state)
               self.atc_repeat_crossed = crossed
               if self.atc_pre_lane_move and crossed and not driver_enabled:
-                self.next_lane_change = False
                 self.lane_change_delay = self.laneChangeDelay
               self.queued_wait = 0.0
             else:
@@ -1046,8 +1040,6 @@ class DesireHelper:
       (carstate.steeringTorque > 0 and blinker_state == BLINKER_RIGHT)
     )
     if steering_pressed_cancel and self.lane_change_state != LaneChangeState.off:
-      if self.fork_cancel is not None and atc_valid and self.fork_cancel.opposed(carstate, self.fork_cancel.fork):
-        self.fork_cancel.cancel(self.fork_cancel.fork, self.driver_blinker_state)
       self.lane_change_direction = LaneChangeDirection.none
       self.lane_change_state = LaneChangeState.off
       self.blinker_ignore = True
