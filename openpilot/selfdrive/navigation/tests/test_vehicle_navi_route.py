@@ -123,6 +123,21 @@ def _cross_roads():
   ]
 
 
+def test_ambiguous_parallel_roads_do_not_synthesize_a_route():
+  roads = [([(x, -150), (x, 350)], 'primary', 'none', True) for x in (-4, 4)]
+  synth = VehicleNaviRouteSynthesizer()
+  assert synth.synthesize(_gps(), _inst('turn', 'right', 450),
+                          MapRenderer(_FakeMapboxArchive(roads)), now=10.) is None
+
+
+def test_equally_plausible_nearby_turns_do_not_choose_arbitrarily():
+  roads = [([(0, -150), (0, 350)], 'primary', 'none', True)]
+  roads += [([(0, y), (220, y)], 'secondary', 'none', True) for y in (70, 90)]
+  synth = VehicleNaviRouteSynthesizer()
+  assert synth.synthesize(_gps(), _inst('turn', 'right', 80),
+                          MapRenderer(_FakeMapboxArchive(roads)), now=10.) is None
+
+
 def test_straight_distant_maneuver_renders_valid_nav_map():
   renderer = MapRenderer(_FakeMapboxArchive(_cross_roads()))
   synth = VehicleNaviRouteSynthesizer()
@@ -260,14 +275,23 @@ def test_route_source_stock_navi_priority_and_map_input_handshake(monkeypatch):
   assert not stock_navi_map_active(sm, route_id=777, tracker=None, fresh_tbt=True, enabled=True)
   sm['carrotNavi'].connected = False
 
-  # Verify MapInput accepts stock-navi nav_map + navigation when route_id matches.
+  # Verify stock maps retain the base branch command policy; explicit test override still disables it.
   monkeypatch.setattr(map_client.time, 'monotonic', lambda: 10.0)
-  client = MapInput()
+  client = MapInput(nav_command_enabled=False)
   client.client = NS(is_connected=lambda: True, recv=lambda _: None)
   client.image = np.full((SIZE, SIZE), 128, np.uint8)
   client.image_time = 9.9
   client.route_time = 777
-  out = client.update(NS(views={'nav_map': None}), sm, 10.0)
+  out_zero = client.update(NS(views={'nav_map': None}), sm, 10.0)
+  assert 'nav_map' in out_zero and 'navigation' in out_zero
+  assert not out_zero['navigation'].any()
+
+  client_cmd = MapInput()
+  client_cmd.client = NS(is_connected=lambda: True, recv=lambda _: None)
+  client_cmd.image = np.full((SIZE, SIZE), 128, np.uint8)
+  client_cmd.image_time = 9.9
+  client_cmd.route_time = 777
+  out = client_cmd.update(NS(views={'nav_map': None}), sm, 10.0)
   assert 'nav_map' in out and 'navigation' in out
   assert out['navigation'][10] == 1.0  # Valhalla 'right' turn
 
