@@ -124,17 +124,30 @@ Carrot Web 설정 화면에서는 다음 기능을 사용할 수 있습니다.
 
 | 대분류 | 항목 수 | 중분류 |
 |---|---:|---|
-| 주행 제어 | 176 | 시작·오토, Tesla, 버튼·프리셋, 차량 조향, 속도·감속, 크루즈·차간 |
+| 주행 제어 | 162 | 시작·오토, Tesla, 버튼·프리셋, 차량 조향, 속도·감속, 순정 내비 (vNAVI), 크루즈·차간 |
+| ATC · 자동회전 | 15 | 공통 ATC, 순정 내비 ATC |
 | 차량·하드웨어 | 20 | 현대·기아, CANFD·HDA, 레이더, 운전자 모니터링, 차량 보조, 기기 하드웨어 |
 | 화면 표시 | 33 | 정보 표시, 경로 표시, 밝기·주행화면, 외부 HUD |
 | 시스템 | 9 | 녹화·전원, 네트워크·지도, 사운드, 소프트웨어 |
+| ej | 20 | 브랜치 전용 설정 |
+| Joongyu Lab | 36 | 브랜치 전용 설정 |
 
-| Joongyu Lab | 37 | 브랜치 전용 램프·제어 설정 |
-| ej | 20 | 브랜치 전용 조향·제동 설정 |
+
+
+## ATC · 자동회전
+
+설정 첫 화면 맨 위의 **ATC · 자동회전** 구역에서 원하는 카드를 바로 엽니다. 기존 설정값과 기본값은 유지됩니다.
+
+| 메뉴 | 설정 |
+|---|---|
+| 공통 ATC | `AutoTurnControl`, `AutoTurnControlSpeedTurn`, `AutoTurnControlTurnEnd`, `AutoTurnMapChange`, `AtcPreLaneChange`; 우회전 전 차로변경 거리는 `AutoTurnControl` 상세의 `AutoTurnControlRightLaneChange` |
+| 순정 내비 ATC | `VehicleNaviAtcControl`, `VehicleNaviAtcSeparateSettings`, `VehicleNaviAtcMode`, `VehicleNaviAtcTurnSpeed`, `VehicleNaviAtcHighwaySpeed`, `VehicleNaviAtcTurnEnd`, `VehicleNaviAtcMapChange`, `VehicleNaviAtcRightLaneChange`, `VehicleNaviAtcPreLaneChange` |
+
+순정 내비의 **ATC 설정 출처**를 끄면 공통 ATC 값을 따르고, 켜면 순정 내비 전용 값을 사용합니다. 일반 차로변경의 토크·지연·차선·BSD 조건은 **주행 제어 → 차량 조향 → 차로 변경**에 있습니다. [ATC 동작과 제한](lane-change.md)을 확인하세요.
 
 ## 주행 제어
 
-주행 제어는 주행 동작에 영향을 줄 수 있는 176개 항목입니다. 한 번에 여러 값을 변경하지 마세요.
+주행 제어는 주행 동작에 영향을 줄 수 있는 상위 131개(상세·검색 전용 포함 143개) 항목입니다. 한 번에 여러 값을 변경하지 마세요.
 
 <a id="start-auto"></a>
 ### 시작·오토 — 9개; Tesla — 6개
@@ -179,7 +192,7 @@ Carrot Web 설정 화면에서는 다음 기능을 사용할 수 있습니다.
 | ONNX 차선·BSD | `ShareData`, `OnnxBsdEnabled`, `OnnxLaneThreshold`, `OnnxLaneIntervalMs`, `OnnxBsdThreshold`, `OnnxBsdSmoothingMs`, `OnnxBsdIntervalMs` | 차선 종류 인식과 별도 카메라 BSD 실행 및 세부 조정 |
 | 중앙 보정 | `PathOffset`, `CameraYawTrimDeg` | 레인모드 경로의 좌우 위치와 카메라 YAW 미세 보정 |
 | 조향감 | `SteerActuatorDelay`, `CenterToFrontRatio`, `LatSmoothSec`, `LatSuspendAngleDeg`, `CustomSR`, `SteerRatioRate` | 조향 시점, 무게중심 비율, 평활화, 일시중지 각도와 조향비 |
-| [차로 변경](lane-change.md)·자동 턴 | `LaneChangeNeedTorque`, `LaneChangeDelay`, `LaneChangeBsd`, `LaneLineCheck`, `BlinkerLatchedTurn`, `LaneChangeLeverWait`, `AutoTurnControl`, `AutoTurnControlRightLaneChange`, `ManualLaneChangeIndicator`, `ManualTurnIndicator`, `ModelDesireIndicator`, `ModelPathIndicator`, `AutoTurnControlSpeedTurn`, `AutoTurnControlTurnEnd`, `AutoTurnMapChange`, `AtcPreLaneChange` | 차로 변경 진입 조건, ATC 동작 및 분기 사전 차로 이동 |
+| [차로 변경](lane-change.md) | `LaneChangeNeedTorque`, `LaneChangeDelay`, `LaneChangeBsd`, `LaneLineCheck` | 차로 변경 진입 조건; ATC는 첫 화면의 별도 메뉴 |
 | 레인모드 | `LatMpcPathCost`, `LatMpcMotionCost`, `LatMpcAccelCost`, `LatMpcJerkCost`, `LatMpcSteeringRateCost`, `LatMpcInputOffset`, `UseLaneLineSpeed`, `UseLaneLineCurveSpeed`, `AdjustLaneOffset` | 레인모드 MPC 가중치와 차선 사용 조건 |
 | 고급 토크·토크 계수 | `LateralTorqueCustom`, `LateralTorqueAccelFactor`, `LateralTorqueFriction`, `LateralTorqueKpV`, `LateralTorqueKiV`, `LateralTorqueKf`, `LateralTorqueKd` | 커스텀 토크 제어 계수 |
 | 고급 토크·검색 전용 | `NNFF` | 토크 조향의 신경망 피드포워드 옵션 |
@@ -234,9 +247,23 @@ VW MEB(ID.4 포함)에도 수동 조향비와 학습 비율이 적용됩니다. 
 
 `AutoNaviSpeedCtrlMode`는 `0` 미사용, `1` 과속카메라, `2` 과속카메라+방지턱, `3` 과속카메라+방지턱+이동식카메라입니다.
 
+`AutoNaviSpeedDecelRate`의 기본값은 `120`(1.20m/s²)이며, 값이 낮을수록 더 먼 거리에서 감속을 시작합니다. 기존 저장값은 업데이트만으로 변경되지 않습니다. `AutoNaviSpeedSafetyFactor`는 감속 목표에 적용하는 제한속도 비율입니다. 감속이 이상하면 값부터 바꾸지 말고 이벤트 종류, 제한속도와 남은 거리가 정상 수신되는지 먼저 확인하세요.
+
+`TrafficLightDetectMode`는 `0` 미사용, `1` 정지만 감지, `2` 정지와 출발을 모두 감지합니다. 모델 판단에 의존하므로 운전자가 항상 직접 확인해야 합니다.
+
+<a id="vnavi"></a>
+### 순정 내비 (vNAVI) — 상위 12개 + 감속 취소 상세 5개
+
+순정 내비의 카메라·구간·커브 감속은 이 카드에서 관리합니다. 경로주행과 회전 안내 설정은 **설정 → ATC · 자동회전 → 순정 내비 ATC**에서 엽니다.
+
+| 세부 구역 | 파라미터 | 용도 |
+|---|---|---|
+| [단속·스쿨존·방지턱](speed-deceleration.md#speed-camera) | `VehicleNaviCanControl`, `VehicleSpeedCameraControlMode`, `VehicleSpeedCameraDistanceTime`, `VehicleNaviSectionAvgControl`, `VehicleNaviSchoolZoneControl`, `VehicleNaviDecelCancel`(`VehicleNaviDecelCancelBox`, `VehicleNaviDecelCancelMobileZone`, `VehicleNaviDecelCancelBump`, `VehicleNaviDecelCancelUnknown`, `VehicleNaviDecelCancelEarlyWarning`) | 동일 CAN 형식의 차종 공통 지원, 순정 카메라 거리 연결·가상거리, EV4 카메라·방지턱·구간단속 지원, PV5 단속 유지·해제 및 감속 취소 세부 항목 |
+| [커브·램프·분기](speed-deceleration.md#curve-turn) | `VehicleNaviCurveControl`, `VehicleNaviCurveMppControl`, `VehicleNaviRampCurveControl`, `VehicleNaviCurveSpeedFactor`, `VehicleNaviCurveCtrlEnd`, `VehicleNaviJunctionAssist` | 순정 내비 본선 커브·조건부 진출 램프 사전 감속 및 분기·합류 보조 |
+
 외부 내비 연결 중에는 감속·카운트다운·내비 속도 표시에 외부 내비만 사용합니다. 외부 내비의 안내 항목이 없어도 순정 내비는 제외하며, 연결 종료 또는 수신 시간 초과가 확인되면 순정 내비 설정을 다시 적용합니다.
 
-`VehicleNaviRouteDrive`는 명시적인 TBT가 없는 차량에서도 호환되는 ADASIS의 실제 안내 경로에 포함된 뚜렷한 좌·우회전을 ATC에 전달할 수 있습니다. 목적지 없는 예상 경로는 제외하며, 재탐색·안내 종료·수신 만료 때 후보를 버립니다. 지원 범위와 회전 판정 제한은 [ATC 상세 설명](lane-change.md)을 참고하세요.
+`VehicleNaviAtcControl`는 명시적인 TBT가 없는 차량에서도 호환되는 ADASIS의 실제 안내 경로에 포함된 뚜렷한 좌·우회전을 ATC에 전달할 수 있습니다. 목적지 없는 예상 경로는 제외하며, 재탐색·안내 종료·수신 만료 때 후보를 버립니다. 지원 범위와 회전 판정 제한은 [ATC 상세 설명](lane-change.md)을 참고하세요.
 
 순정 내비 커브 감속과 분기·합류 가속 완화는 기본 꺼짐이며, 지원되는 내비 형식과 유효한 경로·도로 정보가 필요합니다. 외부 내비가 우선합니다. 여섯 설정의 조건과 범위는 [커브·턴 상세 설명](speed-deceleration.md#curve-turn)을 참고하세요.
 
@@ -598,3 +625,5 @@ Carrot Web 도구의 모델 변경 창에서 CD210과 Cheddar를 선택합니다
 - `GpsSpeedCalib`은 기본 꺼짐입니다. 켜면 GPS와 바퀴 속도로 보정 비율을 누적 학습하고 저장합니다. 실제 속도를 괄호로 표시하며 학습 중에는 진행률을 표시합니다. 속도 보정은 감속 기준에도 영향을 주므로 기존 표시 속도와 차이가 날 수 있습니다.
 - `ObdBleDongle`은 기본 꺼짐입니다. 호환 BLE ELM327 동글을 연결한 C4에서만 사용합니다. 배터리·모터·타이어 정보를 기록하고 상태·온도 표시 아래에 타이어 패널을 배치합니다. 오래되거나 없는 측정값은 `--`로 표시합니다. 수집 중에는 휴대전화 앱이 같은 동글에 연결할 수 없습니다.
 - 이 브랜치의 C/J 온도 표시와 주행 중 DM 아이콘 숨김은 유지됩니다. CAN 배지는 표시하지 않습니다.
+
+Joongyu Lab 및 ej의 브랜치 전용 설정과 기존 기본값은 유지합니다.
