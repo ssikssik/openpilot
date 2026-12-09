@@ -55,8 +55,10 @@ def test_hud_draws_the_panel_after_the_badges_from_obd_data():
   tree = _tree(HUD)
   paint = ast.unparse(_method(tree, "HudRenderer", "_paint"))
   assert paint.index("_badges_bottom = rect.y") < paint.index("_draw_egpu_badge(rect)") < paint.index("_draw_obd_tires(rect)")
-  for name in ("_draw_egpu_badge", "_draw_can_badge"):
-    assert "self._badges_bottom = badge.y + badge.height" in ast.unparse(_method(tree, "HudRenderer", name)), name
+  runtime = ast.unparse(_method(tree, "HudRenderer", "_draw_runtime_badge"))
+  assert "self._badges_bottom = max(self._badges_bottom, badge.y + badge.height)" in runtime
+  cls = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "HudRenderer")
+  assert "_draw_can_badge" not in {n.name for n in cls.body if isinstance(n, ast.FunctionDef)}
   draw = ast.unparse(_method(tree, "HudRenderer", "_draw_obd_tires"))
   for needle in ("ui_state.started", "ui_state.obd_ble_dongle", "obdData", "obd_tire_panel_rect", "obd_tire_cells", "tiresMonoTime"):
     assert needle in draw, needle
@@ -70,11 +72,11 @@ def test_road_view_no_longer_gates_the_dm_preview():
 
 
 @pytest.mark.parametrize("obd", (False, True))
-def test_dm_preview_drawn_with_or_without_the_panel(screen, obd):
+def test_user_hidden_dm_preview_stays_hidden_with_or_without_panel(screen, obd):
   view, state, _ = screen
   state.obd_ble_dongle = obd
   view._render(None)
-  view._driver_state_renderer.draw_onroad.assert_called_once()
+  view._driver_state_renderer.draw_onroad.assert_not_called()
   view._hud_renderer.render.assert_called_once()
 
 

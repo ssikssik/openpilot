@@ -120,21 +120,21 @@ Ignoring `x0.01`, `x0.001`, `cm`, `km/h`, or `%` can make a value appear one hun
 
 ## Settings map
 
-The current `carrot_settings.json` contains **267 parameters**. This branch includes Joongyu Lab and ej menus in addition to the upstream menu groups:
+The current `carrot_settings.json` contains **295 parameters**. This branch includes Joongyu Lab and ej menus in addition to the upstream menu groups:
 
 | Category | Count | Groups |
 |---|---:|---|
-| Driving control | 151 | Startup and auto, Tesla, buttons and presets, steering, speed and deceleration, cruise and following gap |
+| Driving control | 176 | Startup and auto, Tesla, buttons and presets, steering, speed and deceleration, cruise and following gap |
 | Vehicle and hardware | 20 | Hyundai/Kia, CAN FD/HDA, radar, driver monitoring, vehicle assistance, device hardware |
-| Display | 35 | Information, path, brightness/on-road view, external HUD |
+| Display | 33 | Information, path, brightness/on-road view, external HUD |
 | System | 9 | Recording/power, network/map, sound, software |
 
-| Joongyu Lab | 36 | Branch-specific lamp and control settings |
-| ej | 16 | Branch-specific steering and braking settings |
+| Joongyu Lab | 37 | Branch-specific lamp and control settings |
+| ej | 20 | Branch-specific steering and braking settings |
 
 ## Driving control
 
-These 151 settings can affect driving behavior. Change one item at a time.
+These 176 settings can affect driving behavior. Change one item at a time.
 
 <a id="start-auto"></a>
 ### Startup and auto — 9 settings; Tesla — 6 settings
@@ -233,6 +233,8 @@ Force-sensor trends do not establish loss of hand contact or driver consent to h
 `AutoNaviSpeedCtrlMode` is `0` off, `1` fixed speed cameras, `2` cameras plus speed bumps, or `3` those events plus mobile-camera events.
 
 While external navigation is connected, deceleration, countdowns, and navigation speed displays use it exclusively. Stock navigation remains excluded even without an external guidance item and resumes according to its settings after disconnection or receive timeout is detected.
+
+On cars without explicit TBT, `VehicleNaviRouteDrive` can also supply clear left/right turns on a compatible ADASIS selected guidance route to ATC. Unguided predicted paths are excluded; recalculation, route cancellation and expired reception discard candidates. See the [ATC guide](lane-change.md) for supported scope and turn-classification limits.
 
 Stock-navigation curve deceleration and junction acceleration assistance default to off, require supported navigation formats and valid path/road information, and yield to external navigation. See [Curves and turns](speed-deceleration.md#curve-turn) for the six settings and their conditions.
 
@@ -565,3 +567,9 @@ Choose CD210 or Cheddar in the Carrot Web Tools model dialog. CD210 is the defau
 ## APRK diagnostics and the retired SPAS selector
 
 `CanfdAprkDiag` retains its parked-in-P, disengaged and output-ownership checks. A saved retired host-SPAS selector (`CanfdBlinkerControl`) alone no longer blocks the diagnostic connection. Active Kick, indicator trials and steering trials still prevent the probe from starting.
+
+## Joongyu Lab: GPS calibration and OBD collection
+
+- `GpsSpeedCalib` defaults to OFF. When enabled, it learns and saves a cumulative GPS-to-wheel speed ratio. True speed appears in brackets, with progress while learning. Calibration also changes the speed used by deceleration policies and may differ from cluster speed.
+- `ObdBleDongle` defaults to OFF and requires a C4 with a compatible BLE ELM327 dongle. It logs battery, motor and tire data and places the tire panel below status and temperature badges. Missing or stale readings show `--`. Phone apps cannot share the dongle while collection is active.
+- This branch retains its C/J temperature row and hidden onroad DM icon. The CAN badge stays hidden.

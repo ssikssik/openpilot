@@ -10,6 +10,7 @@ from opendbc.car.common.conversions import Conversions as CV
 from opendbc.car.carlog import carlog
 from opendbc.car.hyundai.hyundaicanfd import CanBus
 from opendbc.car.hyundai.navi_speedcam import SpeedcamPolicy
+from opendbc.car.hyundai.navi_turn import NaviTurn
 from opendbc.car.hyundai.section_average import SectionAverage
 from opendbc.car.hyundai.steering_touch import HyundaiSteeringTouch
 from opendbc.car.hyundai.rear_gap import tbt_bsd_inputs
@@ -371,6 +372,7 @@ class CarState(CarStateBase):
     self.motorway_frames = 0
     self.canfd_wrapped_navi = CP.carFingerprint == CAR.KIA_PV5
     self.canfd_ev4_navi = CP.carFingerprint == CAR.KIA_EV4
+    self.navi_turn = NaviTurn(self.canfd_wrapped_navi or self.canfd_ev4_navi)
     self.canfd_wrapped_navi_full = self.canfd_ev4_navi
     self.hda_info_msg = CANFD_HDA_INFO_MSG if (self.canfd_wrapped_navi or self.canfd_ev4_navi) else "HDA_INFO_4A3"
     self.navi_position_msg = CANFD_NAVI_POSITION_MSG if (self.canfd_wrapped_navi or self.canfd_ev4_navi) else "NEW_MSG_4B4"
@@ -1468,6 +1470,8 @@ class CarState(CarStateBase):
     if btype not in (VEHICLE_NAVI_STUB_EXIT_BRANCH_TYPE, VEHICLE_NAVI_STUB_MERGE_BRANCH_TYPE):
       return None
     path_index = int(values.get("STUB_PATH_INDEX", 63))
+    if path_index in (0, 63):
+      return None
     turn_angle = float(values.get("STUB_TURN_ANGLE", 0.0))
     jtype = 1 if btype == VEHICLE_NAVI_STUB_EXIT_BRANCH_TYPE else 2
     if turn_angle > 0.0:
@@ -1687,14 +1691,35 @@ class CarState(CarStateBase):
           if curve is not None and curve["path_index"] == 9 and self.vehicleNaviCurvePathIndex == 8:
             self._add_vehicle_navi_curve(self.vehicleNaviRampCurves, curve, is_ramp=True)
 
-    if self.navi_stub_09a is not None and self.navi_stub_msg in cp.ts_nanos:
-      timestamp = self._vehicle_navi_curve_timestamp(cp, self.navi_stub_msg)
-      if timestamp > self.vehicleNaviStubTimestamp:
-        self.vehicleNaviStubTimestamp = timestamp
-        if timestamp > self.vehicleNaviRouteResetTimestamp:
-          stub = self._decode_vehicle_navi_stub(self.navi_stub_09a)
-          if stub is not None and (self.vehicleNaviCurvePathIndex is None or stub["path_index"] == self.vehicleNaviCurvePathIndex):
-            self._add_vehicle_navi_junction(stub)
+    if self.navi_stub_09a is not None:
+      # A navigation burst can end in MPP/empty padding. vl contains only that
+      # last frame; consume every accepted receipt without promoting MPP to TBT.
+      latest = self.vehicleNaviStubTimestamp
+      for timestamp, values in self._vehicle_navi_stub_batch(cp, self.navi_stub_msg):
+        if timestamp <= max(self.vehicleNaviStubTimestamp, self.vehicleNaviRouteResetTimestamp):
+          continue
+        latest = max(latest, timestamp)
+        stub = self._decode_vehicle_navi_stub(values)
+        if stub is not None and (self.vehicleNaviCurvePathIndex is None or stub["path_index"] == self.vehicleNaviCurvePathIndex):
+          self._add_vehicle_navi_junction(stub)
+      self.vehicleNaviStubTimestamp = latest
+
+  @staticmethod
+  def _vehicle_navi_stub_batch(cp, name):
+    address, size = (0x09A, 24) if name == CANFD_NAVI_STUB_MSG else (0x4BF, 8)
+    state = cp.message_states.get(address)
+    values = cp.vl_all.get(name, {})
+    count = len(values.get("STUB_OFFSET", ()))
+    # Parser timestamps and vl_all contain only accepted frames, in the same
+    # order. Do not align a truncated timestamp ring with a larger value batch.
+    if state is None or state.size != size or count == 0 or count > len(state.timestamps):
+      return
+    if any(len(v) != count for v in values.values()):
+      return
+    now = cp._last_update_nanos
+    for i, timestamp in enumerate(list(state.timestamps)[-count:]):
+      if timestamp > 0 and 0 <= now - timestamp <= VEHICLE_NAVI_HDA_TIMEOUT_NS:
+        yield timestamp, {key: samples[i] for key, samples in values.items()}
 
   def _vehicle_navi_hda_state(self, cp):
     if self.hda_info_4a3 is None or self.hda_info_msg not in cp.ts_nanos:
@@ -2044,6 +2069,7 @@ class CarState(CarStateBase):
       self.vehicleNaviCarPlayTbtKey = None
       return False
     pending = self._vehicle_navi_carplay_tbt_pending(navi_tbt, ts)
+    ret.vehicleNaviTurnSource = 1  # Explicit TBT owns even unknown/cancel/pending icons.
     decoded = self._decode_vehicle_navi_tbt(navi_tbt, link_class)
     if decoded is not None and decoded["display_type"] in VEHICLE_NAVI_STOCK_ROUNDABOUT_TYPES and not self.canfd_ev4_navi:
       decoded = None
@@ -2907,6 +2933,21 @@ class CarState(CarStateBase):
     ret.naviMotorway = self.motorway_frames >= MOTORWAY_CONFIRM_FRAMES
 
   def _update_vehicle_navi_events(self, cp, ret, speed_limit_cam, cp_alt=None):
+    camera_active = self._update_vehicle_navi_events_and_speed(cp, ret, speed_limit_cam, cp_alt)
+    # Geometry-derived turns are an ATC input only. Publish after existing
+    # section/bump/ramp decisions, which require their original explicit TBT.
+    turn_receiver = getattr(self, 'navi_turn', None)
+    if turn_receiver is not None:
+      link_class, _, hda_fresh = self._vehicle_navi_hda_state(cp)
+      turn = turn_receiver.update(cp, self.totalDistance, hda_fresh=hda_fresh, link_class=link_class,
+                                  tbt_present=ret.vehicleNaviTurnSource == 1)
+      if ret.vehicleNaviTurnSource == 0:
+        ret.vehicleNaviTurnSource = 2
+        if turn is not None:
+          ret.vehicleNaviTurnInfo, ret.vehicleNaviTurnDistance = turn
+    return camera_active
+
+  def _update_vehicle_navi_events_and_speed(self, cp, ret, speed_limit_cam, cp_alt=None):
     ret.speedBumpDistance = 0.0
     ret.schoolZoneActive = False
     ret.vehicleNaviActive = False
@@ -2933,6 +2974,7 @@ class CarState(CarStateBase):
     ret.vehicleNaviTurnDistance = 0.0
     ret.vehicleNaviTurnNextDistance = 0.0
     ret.vehicleNaviTurnDisplayType = 0
+    ret.vehicleNaviTurnSource = 0
     now_ns = getattr(cp, "_last_update_nanos", 0)
     link_class, frw_info, hda_fresh = self._vehicle_navi_hda_state(cp)
     hda_map_cam = hda_fresh and self.hda_info_4a3 is not None and int(self.hda_info_4a3.get("MapSource", 0)) == 2
@@ -3352,11 +3394,7 @@ class CarState(CarStateBase):
     self.vehicleNaviSectionRouteExit = self._vehicle_navi_section_route_exits_early(ret)
     section_ignored = ((not self.speedcamSectionAvgControl) or getattr(self, "vehicleNaviSectionMergeIgnored", False) or
                        self.vehicleNaviSectionRouteExit)
-    # joongyu01 (D4): VehicleNaviSectionAvgControl 0 holds the stock-navi section cap (vehicleNaviSpeedZoneActive) through
-    # the whole zone (hold without unlock, as before PR #590); upstream releases it at 0. At 1, and for the EV4-only 0x094
-    # section (ev4Section), the upstream gates apply. section_suppressed below still picks only matching cameras.
-    section_held = self.vehicleNaviSpeedZoneActive and not self.speedcamSectionAvgControl
-    section_control_enabled = self.vehicleNaviCanControl and ((any_section_active and not section_ignored) or section_held)
+    section_control_enabled = self.vehicleNaviCanControl and any_section_active and not section_ignored
     section_suppressed = self.vehicleNaviCanControl and any_section_active and section_ignored
     if section_control_enabled:
       ret.vehicleNaviActive = True
@@ -3862,6 +3900,11 @@ class CarState(CarStateBase):
       pt_parser._add_message("EV4_DRIVE_MOTOR_ESTIMATE", math.nan, ignore_counter=True)
       pt_parser._add_message("EV4_REAR_DRIVE_MOTOR_ESTIMATE", math.nan, ignore_counter=True)
       pt_parser._add_message("EV4_DISPLAY_POWER_ESTIMATE", math.nan, ignore_counter=True)
+    # Validate route, turn and liveness frame sizes before they enter vl_all,
+    # including malformed frames followed by a valid frame in the same batch.
+    nav_addresses = (0x09A, 0x099, 0x363, 0x364) if ev4_navi or wrapped_navi else (0x4BF, 0x4B9, 0x4B4, 0x4A3)
+    for address in nav_addresses:
+      pt_parser.message_states[address].enforce_size = True
     if CP.extFlags & HyundaiExtFlags.EV_MODE_STATUS_230:
       # Display-only while the signal is fleet-validated: checksum and freshness
       # gate the value without making a counter/alive fault disable controls.

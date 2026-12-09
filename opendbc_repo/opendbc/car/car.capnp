@@ -325,6 +325,7 @@ struct CarState {
   vehicleNaviCurrentLane @141 :UInt8; # EV4 camera estimate, counted from the left; 0 unknown
   vehicleNaviLaneCount @142 :UInt8; # estimated number of lanes; 0 unknown
   vehicleNaviExitPoints @143 :List(VehicleNaviExitPoint); # raw stock-navi exit stubs (branch points) and exit tapers ahead
+  vehicleNaviTurnSource @144 :UInt8; # 0 unavailable, 1 explicit TBT, 2 ADASIS receiver
 
   struct VehicleNaviExitPoint {
     source @0 :UInt8; # 1 stub (0x09A/0x4B5 branch point), 2 taper (0x094 ptype 16 lane zone start)
