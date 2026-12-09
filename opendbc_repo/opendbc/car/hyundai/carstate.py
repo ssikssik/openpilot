@@ -3352,7 +3352,11 @@ class CarState(CarStateBase):
     self.vehicleNaviSectionRouteExit = self._vehicle_navi_section_route_exits_early(ret)
     section_ignored = ((not self.speedcamSectionAvgControl) or getattr(self, "vehicleNaviSectionMergeIgnored", False) or
                        self.vehicleNaviSectionRouteExit)
-    section_control_enabled = self.vehicleNaviCanControl and any_section_active and not section_ignored
+    # joongyu01 (D4): VehicleNaviSectionAvgControl 0 holds the stock-navi section cap (vehicleNaviSpeedZoneActive) through
+    # the whole zone (hold without unlock, as before PR #590); upstream releases it at 0. At 1, and for the EV4-only 0x094
+    # section (ev4Section), the upstream gates apply. section_suppressed below still picks only matching cameras.
+    section_held = self.vehicleNaviSpeedZoneActive and not self.speedcamSectionAvgControl
+    section_control_enabled = self.vehicleNaviCanControl and ((any_section_active and not section_ignored) or section_held)
     section_suppressed = self.vehicleNaviCanControl and any_section_active and section_ignored
     if section_control_enabled:
       ret.vehicleNaviActive = True

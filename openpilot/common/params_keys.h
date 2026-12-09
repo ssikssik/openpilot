@@ -364,6 +364,11 @@ inline static std::unordered_map<std::string, ParamKeyAttributes> keys = {
     {"RadarLatFactor", {PERSISTENT, INT, "0"}},
     {"EnableCornerRadar", {PERSISTENT, INT, "0"}},
     {"RadarCutInLoadShed", {PERSISTENT, INT, "0"}},
+    {"ObdBleDongle", {PERSISTENT, BOOL, "0"}},
+    {"GpsSpeedCalib", {PERSISTENT, BOOL, "0"}},
+    {"GpsSpeedRatio", {PERSISTENT, FLOAT, "0.0"}},  // learned GPS speed / vEgo (speed_calib.py), 0 = not learned
+    {"GpsSpeedRatioWeight", {PERSISTENT, FLOAT, "0.0"}},
+    {"GpsSpeedHist", {PERSISTENT, JSON}},  // cumulative {bin: count} of GPS/vEgo ratios (speed_calib.py)
 
     {"EnableRadarTracksResult", {PERSISTENT | CLEAR_ON_MANAGER_START, INT}},
     {"CanParserResult", {CLEAR_ON_MANAGER_START | CLEAR_ON_OFFROAD_TRANSITION, STRING}},

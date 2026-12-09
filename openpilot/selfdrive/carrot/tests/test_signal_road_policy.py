@@ -35,6 +35,7 @@ class SM(dict):
     super().__init__(inputs(speed=speed, distance=distance, lead=lead))
     self['carState'].canValid = True
     self['carState'].naviMotorway = hda
+    self['carState'].canValid = True
     self.seen = self.valid = self.alive = {'carrotNavi': True, 'carState': True}
     self.recv_time = {'carrotNavi': 100., 'carState': 100.}
     self['carrotNavi'] = NS(schemaVersion=1, connected=True, sessionId='test',
