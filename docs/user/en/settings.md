@@ -192,7 +192,7 @@ Volkswagen's separate `SET` button sets current speed and `RES` restores the pre
 | ONNX Lane and BSD | `ShareData`, `OnnxBsdEnabled`, `OnnxLaneThreshold`, `OnnxLaneIntervalMs`, `OnnxBsdThreshold`, `OnnxBsdSmoothingMs`, `OnnxBsdIntervalMs` | Lane-type detection plus separately controlled camera BSD and tuning |
 | Centering | `PathOffset`, `CameraYawTrimDeg` | Path position and camera-yaw trim |
 | Steering feel | `SteerActuatorDelay`, `CenterToFrontRatio`, `LatSmoothSec`, `LatSuspendAngleDeg`, `CustomSR`, `SteerRatioRate` | Timing, CG ratio, smoothing, suspension angle, and steering ratio |
-| [Lane changes](lane-change.md) | `LaneChangeNeedTorque`, `LaneChangeDelay`, `LaneChangeBsd`, `LaneLineCheck` | Lane-change admission; ATC has its own entry on the first settings screen |
+| [Lane changes](lane-change.md) | `LaneChangeNeedTorque`, `LaneChangeDelay`, `LaneChangeBsd`, `LaneLineCheck`, `BlinkerLatchedTurn`, `LaneChangeLeverWait`, `ManualLaneChangeIndicator`, `ManualTurnIndicator`, `ModelDesireIndicator`, `ModelPathIndicator` | Lane-change admission and this branch's lever/indicator options (Joongyu Lab); ATC has its own entry on the first settings screen |
 | Lane mode | `LatMpcPathCost`, `LatMpcMotionCost`, `LatMpcAccelCost`, `LatMpcJerkCost`, `LatMpcSteeringRateCost`, `LatMpcInputOffset`, `UseLaneLineSpeed`, `UseLaneLineCurveSpeed`, `AdjustLaneOffset` | Lane-mode MPC weights and lane-line conditions |
 | Advanced torque | `LateralTorqueCustom`, `LateralTorqueAccelFactor`, `LateralTorqueFriction`, `LateralTorqueKpV`, `LateralTorqueKiV`, `LateralTorqueKf`, `LateralTorqueKd` | Custom torque-control gains |
 | Advanced torque, search only | `NNFF` | Neural-network feedforward for torque steering |
@@ -604,3 +604,7 @@ Choose CD210 or Cheddar in the Carrot Web Tools model dialog. CD210 is the defau
 - This branch retains its C/J temperature row and hidden onroad DM icon. The CAN badge stays hidden.
 
 Branch-specific Joongyu Lab and ej settings and existing defaults remain unchanged.
+
+### Selecting an OBD dongle in Bluetooth connections
+
+Use **Tools → Bluetooth connections** to scan and choose each device's purpose. OBD collection connects only to the address selected with **Use as OBD2 dongle**, rather than matching a device name. Without a selection, the OBD collector does not connect a Bluetooth device. Disconnect preserves saved use; deleting a device removes its saved remote configuration and matching OBD selection. `ObdBleDongle` still defaults to OFF.

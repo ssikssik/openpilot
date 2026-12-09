@@ -192,7 +192,7 @@ Carrot Web 설정 화면에서는 다음 기능을 사용할 수 있습니다.
 | ONNX 차선·BSD | `ShareData`, `OnnxBsdEnabled`, `OnnxLaneThreshold`, `OnnxLaneIntervalMs`, `OnnxBsdThreshold`, `OnnxBsdSmoothingMs`, `OnnxBsdIntervalMs` | 차선 종류 인식과 별도 카메라 BSD 실행 및 세부 조정 |
 | 중앙 보정 | `PathOffset`, `CameraYawTrimDeg` | 레인모드 경로의 좌우 위치와 카메라 YAW 미세 보정 |
 | 조향감 | `SteerActuatorDelay`, `CenterToFrontRatio`, `LatSmoothSec`, `LatSuspendAngleDeg`, `CustomSR`, `SteerRatioRate` | 조향 시점, 무게중심 비율, 평활화, 일시중지 각도와 조향비 |
-| [차로 변경](lane-change.md) | `LaneChangeNeedTorque`, `LaneChangeDelay`, `LaneChangeBsd`, `LaneLineCheck` | 차로 변경 진입 조건; ATC는 첫 화면의 별도 메뉴 |
+| [차로 변경](lane-change.md) | `LaneChangeNeedTorque`, `LaneChangeDelay`, `LaneChangeBsd`, `LaneLineCheck`, `BlinkerLatchedTurn`, `LaneChangeLeverWait`, `ManualLaneChangeIndicator`, `ManualTurnIndicator`, `ModelDesireIndicator`, `ModelPathIndicator` | 차로 변경 진입 조건과 이 브랜치의 레버·깜빡이 옵션(Joongyu Lab); ATC는 첫 화면의 별도 메뉴 |
 | 레인모드 | `LatMpcPathCost`, `LatMpcMotionCost`, `LatMpcAccelCost`, `LatMpcJerkCost`, `LatMpcSteeringRateCost`, `LatMpcInputOffset`, `UseLaneLineSpeed`, `UseLaneLineCurveSpeed`, `AdjustLaneOffset` | 레인모드 MPC 가중치와 차선 사용 조건 |
 | 고급 토크·토크 계수 | `LateralTorqueCustom`, `LateralTorqueAccelFactor`, `LateralTorqueFriction`, `LateralTorqueKpV`, `LateralTorqueKiV`, `LateralTorqueKf`, `LateralTorqueKd` | 커스텀 토크 제어 계수 |
 | 고급 토크·검색 전용 | `NNFF` | 토크 조향의 신경망 피드포워드 옵션 |
@@ -627,3 +627,7 @@ Carrot Web 도구의 모델 변경 창에서 CD210과 Cheddar를 선택합니다
 - 이 브랜치의 C/J 온도 표시와 주행 중 DM 아이콘 숨김은 유지됩니다. CAN 배지는 표시하지 않습니다.
 
 Joongyu Lab 및 ej의 브랜치 전용 설정과 기존 기본값은 유지합니다.
+
+### 블루투스 연결에서 OBD 동글 선택
+
+도구의 **블루투스 연결** 화면에서 검색한 장치의 용도를 선택합니다. OBD 수집에는 **OBD2 동글로 사용**을 선택한 장치 주소만 사용하며, 장치 이름으로 자동 선택하지 않습니다. 선택이 없으면 OBD 수집기가 블루투스 장치를 연결하지 않습니다. 연결 해제는 저장된 용도를 유지하고, 장치 삭제는 저장된 리모컨 설정과 해당 OBD 선택을 지웁니다. `ObdBleDongle`의 기본값은 계속 꺼짐입니다.
