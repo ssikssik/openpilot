@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 import os
+import time
 
 import numpy as np
 import requests
@@ -210,12 +211,33 @@ class RouteEngine:
     return self.reroute_counter > REROUTE_COUNTER_MIN
 
 
+def publish_vehicle_turn(reader, sock, pm):
+  reader.consume(messaging.drain_sock(sock))
+  turn = reader.current(time.monotonic_ns())
+  msg = messaging.new_message('navInstruction', valid=turn is not None)
+  if turn is not None:
+    turn.write(msg.navInstruction)
+  pm.send('navInstruction', msg)
+
+
 def main():
+  params = Params()
+  # Explicit native mode only. Stock navigation always wins when both are set.
+  if not params.get_bool("NavigationEnabled") and params.get_bool("EV4Navigation"):
+    from openpilot.selfdrive.navigation.ev4_tbt import TurnReader
+    reader = TurnReader()
+    sock = messaging.sub_sock("can")
+    pm = messaging.PubMaster(["navInstruction"])
+    rk = Ratekeeper(1.0)
+    while True:
+      publish_vehicle_turn(reader, sock, pm)
+      rk.keep_time()
+
   pm = messaging.PubMaster(['navInstruction', 'navRoute'])
   sm = messaging.SubMaster(['gpsLocation', 'gpsLocationExternal'])
 
   rk = Ratekeeper(1.0)
-  route_engine = RouteEngine(sm, pm)
+  route_engine = RouteEngine(sm, pm, params)
   while True:
     route_engine.update()
     rk.keep_time()

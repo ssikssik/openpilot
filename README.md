@@ -1,3 +1,15 @@
+## ssik-lite · EV4 개발 브랜치
+
+[순정 openpilot 2b1151b7d](https://github.com/commaai/openpilot/commit/2b1151b7d0a324cbd26663b15e60bb4d9b102457)의 파일과 서브모듈 버전을 그대로 복사한 뒤 변경 사항을 쌓았습니다. 순정 전체 커밋 이력은 포함하지 않습니다.
+
+**EV4 차량 제어는 지원하지 않습니다.** 순정 opendbc에 EV4 차종 인식과 조향 제어가 없어 실차 설치용으로 검증되지 않았습니다. 아래 순정 설명과 설치 명령은 commaai 원본에 해당합니다.
+
+- 콤마 4 개발자 설정에서 `EV4 turn guidance`는 기본으로 꺼져 있습니다. 정차 중 켜면 다음 주행부터 순정 차량 내비의 일부 회전·분기 안내를 표시합니다. `navigation (alpha)`를 함께 켜면 openpilot 경로가 우선합니다.
+- EV4 안내만 선택하면 기존 `navd`가 버스 0의 24바이트 0x2A3을 읽습니다. 별도 지도 프로세스, 경로 합성, 도착 시간 추정은 사용하지 않습니다. 화면 갱신은 초당 1회이며 짧은 안내는 누락될 수 있습니다.
+- [ATC·차로변경 검증 코드](openpilot/selfdrive/controls/lib/ev4_preview.py)는 오프라인에서만 사용합니다. [당근](https://github.com/ajouatom/openpilot/tree/9518ffdc5dff6e0a2c98123a93fffa33ec5b274d)의 분기 판단, [ssikssik](https://github.com/ssikssik/openpilot/tree/3e66a7787169427b9fdcea065e6b8b44ba919974)의 거리 상한, [sunnypilot](https://github.com/sunnypilot/sunnypilot/tree/e3856e8cbb0421af5b5c9caf366dc28bbcea2177)의 대기 시간 설정 방식을 참고했습니다. 방향별 준비 거리는 기본 0m입니다. 실제 차로 인식과 측방 차량 데이터 연결은 남아 있습니다.
+
+---
+
 <div align="center" style="text-align: center;">
 
 <h1>openpilot</h1>

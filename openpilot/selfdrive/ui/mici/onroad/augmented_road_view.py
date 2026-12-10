@@ -235,7 +235,7 @@ class AugmentedRoadView(CameraView):
     self._update_calibration()
 
     alert_to_render, not_animating_out = self._alert_renderer.will_render()
-    show_navigation = ui_state.navigation_enabled and ui_state.nav_destination_set and alert_to_render is None
+    show_navigation = alert_to_render is None and ((ui_state.navigation_enabled and ui_state.nav_destination_set) or self._navigation.vehicle_guidance)
 
     # Create inner content area with border padding. Without navigation, the black side panel is on the left
     side_panel = 0 if show_navigation else SIDE_PANEL_WIDTH

@@ -1,10 +1,12 @@
 import itertools
+import time
 import numpy as np
 import raylib_nb as rl
 
 from msgq.visionipc import VisionIpcClient
 from openpilot.cereal.visionipc import VisionStreamType
 from openpilot.common.constants import CV
+from openpilot.selfdrive.navigation.ev4_tbt import SOURCES
 from openpilot.selfdrive.navigation.helpers import latest_gps_source
 from openpilot.selfdrive.navigation.renderer import EGO, ROUTE_INTENSITY, SIZE
 from openpilot.selfdrive.ui.onroad.cameraview import CONNECTION_RETRY_INTERVAL
@@ -44,6 +46,8 @@ class NavigationPanel(Widget):
     self._muted = rl.Color(162, 175, 185, 255)
 
   def _update_state(self):
+    if self.vehicle_guidance:
+      return
     if not self._client.is_connected():
       if rl.get_time() - self._last_connect < CONNECTION_RETRY_INTERVAL:
         return
@@ -62,6 +66,12 @@ class NavigationPanel(Widget):
   @property
   def routing(self):
     return ui_state.sm.valid['navInstruction'] and ui_state.sm.alive['navInstruction']
+
+  @property
+  def vehicle_guidance(self):
+    sm = ui_state.sm
+    return (self.routing and sm['navInstruction'].maneuverPrimaryText in SOURCES and
+            0 <= time.monotonic() - sm.recv_time['navInstruction'] < 2)
 
   @property
   def map_ready(self):
@@ -100,6 +110,11 @@ class NavigationPanel(Widget):
     else:
       gui_label(rl.Rectangle(x+12, y+18, rect.width-24, 30), 'Waiting for route', 26, rl.WHITE, FontWeight.BOLD,
                 alignment_vertical=TextAlignmentVertical.TOP)
+    if self.vehicle_guidance:
+      # TBT has no polyline or ETA. Avoid implying there is a route for the model.
+      gui_label(rl.Rectangle(x+12, y+72, rect.width-24, 38), instruction.maneuverType.upper(), 28, self._accent, FontWeight.BOLD)
+      gui_label(rl.Rectangle(x+12, y+118, rect.width-24, 38), instruction.maneuverPrimaryText, 24, self._muted, FontWeight.MEDIUM)
+      return
     map_rect = rl.Rectangle(x+8, y+61, rect.width-16, rect.height-111)
     rl.draw_rectangle_rec(map_rect, rl.BLACK)
     if self._texture is not None and self.map_ready:
