@@ -1,6 +1,8 @@
 ## ssik-lite · EV4 개발 브랜치
 
-[순정 openpilot 2b1151b7d](https://github.com/commaai/openpilot/commit/2b1151b7d0a324cbd26663b15e60bb4d9b102457)의 파일과 서브모듈 버전을 그대로 복사한 뒤 변경 사항을 쌓았습니다. 순정 전체 커밋 이력은 포함하지 않습니다.
+[순정 openpilot 2b1151b7d](https://github.com/commaai/openpilot/commit/2b1151b7d0a324cbd26663b15e60bb4d9b102457)의 스냅샷과 동일한 서브모듈 버전을 사용합니다. 순정 전체 커밋 이력은 포함하지 않습니다.
+
+모델과 화면 리소스는 comma의 공개 Hugging Face 저장소에서 순정과 동일한 SHA-256 값으로 받습니다. GitHub LFS 대신 이 브랜치의 `./lfs.py pull`을 사용합니다. 외장 GPU용 대형 모델이 필요 없는 개발 환경에서는 `./lfs.py pull --exclude='openpilot/selfdrive/modeld/models/big_driving_tinygrad.pkl'`로 약 765 MB를 절약할 수 있습니다.
 
 **EV4 차량 제어는 지원하지 않습니다.** 순정 opendbc에 EV4 차종 인식과 조향 제어가 없어 실차 설치용으로 검증되지 않았습니다. 아래 순정 설명과 설치 명령은 commaai 원본에 해당합니다.
 
