@@ -600,7 +600,7 @@ Choose CD210 or Cheddar in the Carrot Web Tools model dialog. CD210 is the defau
 ## Joongyu Lab: GPS calibration and OBD collection
 
 - `GpsSpeedCalib` defaults to OFF. When enabled, it learns and saves a cumulative GPS-to-wheel speed ratio. True speed appears in brackets, with progress while learning. Calibration also changes the speed used by deceleration policies and may differ from cluster speed.
-- `ObdBleDongle` defaults to OFF and requires a C4 with a compatible BLE ELM327 dongle. It logs battery, motor and tire data and places the tire panel below status and temperature badges. Missing or stale readings show `--`. Phone apps cannot share the dongle while collection is active.
+- `ObdBleDongle` defaults to OFF and requires a C4 with a compatible BLE or paired SPP ELM327 dongle. It logs battery, motor and tire data and places the tire panel below status and temperature badges. Missing or stale readings show `--`. Phone apps cannot share the dongle while collection is active.
 - This branch retains its C/J temperature row and hidden onroad DM icon. The CAN badge stays hidden.
 
 Branch-specific Joongyu Lab and ej settings and existing defaults remain unchanged.
@@ -608,3 +608,9 @@ Branch-specific Joongyu Lab and ej settings and existing defaults remain unchang
 ### Selecting an OBD dongle in Bluetooth connections
 
 Use **Tools → Bluetooth connections** to scan and choose each device's purpose. OBD collection connects only to the address selected with **Use as OBD2 dongle**, rather than matching a device name. Without a selection, the OBD collector does not connect a Bluetooth device. Disconnect preserves saved use; deleting a device removes its saved remote configuration and matching OBD selection. `ObdBleDongle` still defaults to OFF.
+
+For a PIN dongle, turn OBD collection off, scan and select **Use as OBD2 dongle (PIN pairing)**, finish pairing, then enable collection. BLE dongles retain selection without pairing. Physical PIN-dongle connectivity has not yet been validated on a vehicle.
+
+### Stock blind-spot view and remote buttons
+
+`CanfdBvmView` and `CanfdBvmReverse` requests yield while the car displays its own blind-spot view and resume one second after the last active stock signal. Bluetooth left/right BVM actions toggle on the same button and override the reverse setting, while still yielding to the stock view. Default remote mappings and saved settings remain unchanged.
