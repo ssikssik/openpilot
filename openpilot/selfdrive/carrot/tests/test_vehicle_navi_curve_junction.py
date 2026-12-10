@@ -414,6 +414,7 @@ def test_carrot_planner_junction_accel_smoothing():
 
 
 def test_hud_and_cluster_render_ramp_and_junction_badges(monkeypatch):
+  assert format_vehicle_navi_junction(3, 2, 120) == "FORK -> 120m"
   assert format_vehicle_navi_junction(1, 2, 220) == "FORK -> 220m"
   assert format_vehicle_navi_junction(2, 1, 0) == "<- MERGE NOW"
   assert format_vehicle_navi_junction(0, 2, 100) == ""
@@ -565,7 +566,7 @@ def test_same_address_wrong_length_cannot_authorize_curve(monkeypatch, bad_name,
   assert _step(cs, parsers, 1.0, frames).vehicleNaviCurveSpeed == 0
 
 
-@pytest.mark.parametrize('fault', ['external', 'dead', 'invalid', 'gas', 'disabled', 'old', 'unseen', 'none'])
+@pytest.mark.parametrize('fault', ['external', 'dead', 'invalid', 'gas', 'disabled', 'old', 'unseen', 'display_only', 'none'])
 def test_junction_accel_uses_navigation_priority_and_live_service(fault):
   class SM(dict):
     valid = {'carrotMan': fault != 'invalid'}
@@ -575,7 +576,8 @@ def test_junction_accel_uses_navigation_priority_and_live_service(fault):
   planner = CarrotPlanner.__new__(CarrotPlanner)
   planner.vehicle_navi_junction_assist = fault != 'disabled'
   cs = SimpleNamespace(vEgo=25, gasPressed=fault == 'gas', vehicleNaviJunctionType=1, vehicleNaviJunctionDistance=100)
-  sm = SM(carrotMan=SimpleNamespace(desiredSpeed=100, vehicleNaviJunctionType=0 if fault == 'external' else 1,
+  jtype = {'external': 0, 'display_only': 3}.get(fault, 1)
+  sm = SM(carrotMan=SimpleNamespace(desiredSpeed=100, vehicleNaviJunctionType=jtype,
                                     vehicleNaviJunctionDistance=100))
   planner._update_vehicle_navi_junction_assist(sm, cs)
   assert planner.vehicle_navi_junction_accel_limited == (fault == 'none')

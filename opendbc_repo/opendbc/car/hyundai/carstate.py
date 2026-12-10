@@ -356,7 +356,7 @@ class CarState(CarStateBase):
     self.ccnc_0x162 = None
     self.canfd_wrapped_navi = CP.carFingerprint == CAR.KIA_PV5
     self.canfd_ev4_navi = CP.carFingerprint == CAR.KIA_EV4
-    self.navi_turn = NaviTurn(self.canfd_wrapped_navi or self.canfd_ev4_navi)
+    self.navi_turn = NaviTurn(self.canfd_wrapped_navi or self.canfd_ev4_navi, gentle_right_fork=CP.carFingerprint == CAR.KIA_EV9)
     self.canfd_wrapped_navi_full = self.canfd_ev4_navi
     self.hda_info_msg = CANFD_HDA_INFO_MSG if (self.canfd_wrapped_navi or self.canfd_ev4_navi) else "HDA_INFO_4A3"
     self.navi_position_msg = CANFD_NAVI_POSITION_MSG if (self.canfd_wrapped_navi or self.canfd_ev4_navi) else "NEW_MSG_4B4"
@@ -2889,6 +2889,8 @@ class CarState(CarStateBase):
         ret.vehicleNaviTurnSource = 2
         if turn is not None:
           ret.vehicleNaviTurnInfo, ret.vehicleNaviTurnDistance = turn
+        elif turn_receiver.fork is not None:
+          ret.vehicleNaviRightForkHintDistance = turn_receiver.fork.distance
     return camera_active
 
   def _update_vehicle_navi_events_and_speed(self, cp, ret, speed_limit_cam, cp_alt=None):

@@ -215,3 +215,40 @@ def test_external_navigation_and_setting_own_atc(owner):
     cs.vehicleNaviTurnInfo = -1
     serv._apply_vehicle_navi_tbt(cs)
     assert not serv.vehicle_navi_tbt_active
+
+
+@pytest.mark.parametrize('fault', [None, 'other_car', 'straight', 'wrong_path', 'one_curve', 'left_curve', 'wrong_fow', 'cancel'])
+def test_ev9_gentle_fork_display_only(monkeypatch, fault):
+  fingerprint = CAR.KIA_EV9 if fault != 'other_car' else CAR.HYUNDAI_IONIQ_5_N
+  cs, parsers, packer = _make_hyundai_state(monkeypatch, fingerprint)
+  bus = parsers[Bus.pt].bus
+  def frame(name, **values):
+    return Bus.pt, packer.make_can_msg(name, bus, values)
+  def tick(t, *frames):
+    heartbeat = (frame('NEW_MSG_4B4', POS_RANGE_AVG_SPEED=0), frame('HDA_INFO_4A3', LinkClass=0))
+    return _step(cs, parsers, t, (*heartbeat, *frames), v_ego=0)
+  def curve(offset, raw):
+    return frame('NEW_MSG_4BA', PROSHORT_PROFILE_TYPE=1, PROSHORT_PATH_INDEX=9 if fault == 'wrong_path' else 8,
+                 PROSHORT_OFFSET=offset, PROSHORT_VALUE_0=raw)
+
+  # Raw 08:44 EV9 segment (809 m) plus the two following distinct curvature samples.
+  tick(1, (Bus.pt, (0x4B9, bytes.fromhex('290379051430fcff'), bus)))
+  tick(1.1, curve(827, 323))
+  tick(1.2, curve(827 if fault == 'one_curve' else 837, 555 if fault == 'left_curve' else 452))
+  tick(1.3, frame('NEW_MSG_4BF', STUB_OFFSET=807, STUB_PATH_INDEX=8, STUB_BRANCH_TYPE=0xA9,
+                  STUB_ROAD_ATTR=0xAD, STUB_LANE_FOW=0x24 if fault == 'wrong_fow' else 0x14,
+                  STUB_TURN_ANGLE=0 if fault == 'straight' else 22.5))
+  if fault == 'cancel':
+    tick(1.4, frame('NEW_MSG_4B9', **_segment_values(2, 0)))
+  cs.totalDistance = 700
+  ret = tick(1.6)
+  hint = getattr(ret, 'vehicleNaviRightForkHintDistance', 0)
+  assert hint == (0 if fault else 107)
+  assert ret.vehicleNaviTurnInfo == -1 and ret.vehicleNaviJunctionType == 0
+  serv = _serv(1)
+  serv.vehicleNaviRouteDrive = True
+  assert serv._vehicle_navi_junction_display(ret) == ((0, 0, 0) if fault else (3, 2, 107))
+  serv.vehicleNaviRouteDrive = False
+  assert serv._vehicle_navi_junction_display(ret) == (0, 0, 0)
+  cs.totalDistance = 808
+  assert getattr(tick(2.0), 'vehicleNaviRightForkHintDistance', 0) == 0

@@ -62,7 +62,7 @@ def deceleration_source_presentation(source: str | None, *, vehicle_navi_active:
 def format_vehicle_navi_junction(junction_type: int, side: int, distance_m: int | float) -> str:
   """Return compact HUD/cluster label for stock-navi fork/merge guidance, or empty string."""
   jtype = int(junction_type or 0)
-  if jtype == 1:
+  if jtype in (1, 3):
     kind = "FORK"
   elif jtype == 2:
     kind = "MERGE"
