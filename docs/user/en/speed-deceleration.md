@@ -186,6 +186,8 @@ At a 60 km/h target (about 16.7 m/s), 6 seconds is about 100 m and 10 seconds is
 
 ### `AutoNaviSpeedDecelRate`
 
+carrot-dev retains its existing fixed two-second camera/bump lead and 80% deceleration-rate compensation. Saved values remain unchanged.
+
 The catalog default and initial Params value are both `120`, corresponding to `1.20 m/s²`. Updating the software does not change an existing saved setting.
 
 The stored value is multiplied by `0.01 m/s²` to calculate the approach curve for cameras and speed bumps:

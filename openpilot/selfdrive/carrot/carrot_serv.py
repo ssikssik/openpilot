@@ -122,9 +122,7 @@ ATC_TURN_SHARP_DEG = 70.0
 MAP_RAMP_STATUS_MAX_AGE_S = 2.0
 MAP_RAMP_READ_INTERVAL_S = 0.2
 MAP_RAMP_HOLD_M = 150.0  # keep the last fresh curves through short map gaps (not long enough to brake for a skipped exit)
-# Camera & speed-bump longitudinal tracking compensation:
-# Account for actuator delay, MPC ramp-up, and target-approach tail settling so deceleration
-# actually completes at the configured CtrlEnd / BumpTime margin rather than right at the obstacle.
+# Preserve carrot-dev camera/bump approach compensation and exit taper lead.
 OBSTACLE_DECEL_LEAD_SEC = 2.0
 OBSTACLE_DECEL_EFF_SCALE = 0.80
 BUMP_GAS_FLOOR_RESUME_MAX_KPH = 60.0

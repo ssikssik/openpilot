@@ -1,0 +1,6 @@
+# 2026-12-11 navigation and apply diagnostics
+
+- Merge upstream b03fa2054, preserving current branch steering limits, remote/SPAS behavior, navigation ownership, DM, models and UI. Diagnostics add bounded wall/thread CPU phase timing only: retain park-assist yielding, remote update ordering and reserved APRK diagnostic filtering.
+- Resolve controller/card conflicts by composing existing behavior with timing marks; do not replace either file wholesale. Combine Tesla test fixture fields with the new timing fields.
+- Per standing carrot-dev navigation policy, exclude upstream removal of the existing two-second camera/bump approach lead and 80% deceleration-rate compensation. Preserve _camera_target_kph, existing section fallback and curve/ramp/fork behavior. Keep the saved-value descriptions and document the branch exception in Korean/English; adapt the new approach-curve regression to test this retained policy. Joongyu cbc3f7d12 is merged first and only adds already-integrated CPU restoration ancestry.
+- Native Params is replaced only in the offline test harness; its missing put_int method is a no-op in that harness. No vehicle Params, radio, services, sysfs or CAN operation is performed. Passing offline tests do not establish the cause of a recorded CAN interruption or closed-loop driving behavior.
