@@ -174,8 +174,6 @@ class PPPSession:
 
 class Modem:
   def __init__(self):
-    from openpilot.system.hardware.tici.hardware import Tici
-    self.device_type = Tici().get_device_type()
     self._ppp = PPPSession()
     self._sim_change = False
     self._apn = ""  # blank = network-provided via PCO
@@ -277,11 +275,6 @@ class Modem:
     ]
     for c in cmds:
       self._at(c)
-
-    # SIM hot-swap detection is specific to the tizi EG25 configuration.
-    if self.device_type == "tizi":
-      self._at('AT+QSIMDET=1,0')
-      self._at('AT+QSIMSTAT=1')
 
   def _do_initializing(self):
     if not os.path.exists(AT_PORT):
@@ -546,9 +539,6 @@ class Modem:
       self._publish_state(**s)
 
   def run(self):
-    if self.device_type == "tici":
-      logging.info("C3 uses ModemManager/QMI")
-      return
     logging.info("starting")
     self._publish_state(state=State.INITIALIZING.value)
     if self._has_modem_manager():
@@ -580,8 +570,6 @@ class Modem:
       time.sleep(STATE_WAIT)
 
   def stop(self):
-    if self.device_type == "tici":
-      return
     self.running = False
     self._ppp.kill()
     self._ppp.cleanup_routes()

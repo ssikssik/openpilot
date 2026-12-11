@@ -3,7 +3,6 @@ import fcntl
 import os
 import queue
 import struct
-import subprocess
 import threading
 import time
 from collections import OrderedDict, namedtuple
@@ -107,7 +106,6 @@ def hw_state_thread(end_event, hw_queue):
   prev_hw_state = None
 
   modem_version = None
-  modem_missing_count = 0
 
   while not end_event.is_set():
     # these are expensive calls. update every 10s
@@ -124,12 +122,6 @@ def hw_state_thread(end_event, hw_queue):
 
           if modem_version is not None:
             cloudlog.event("modem version", version=modem_version)
-          elif TICI and HARDWARE.get_device_type() == "tici":
-            modem_missing_count += 1
-            if modem_missing_count == 4:
-              cloudlog.event("restarting ModemManager")
-              subprocess.run(["sudo", "-n", "systemctl", "restart", "--no-block", "ModemManager"], timeout=5, check=True)
-
         tx, rx = HARDWARE.get_modem_data_usage()
 
         hw_state = HardwareState(
@@ -230,7 +222,7 @@ def hardware_thread(end_event, hw_queue) -> None:
   HARDWARE.initialize_hardware()
   thermal_config = HARDWARE.get_thermal_config()
 
-  fan_controller = FanController(int(1./DT_HW), HARDWARE.get_device_type())
+  fan_controller = FanController(int(1./DT_HW))
 
   while not end_event.is_set():
     sm.update(PANDA_STATES_TIMEOUT)
@@ -304,8 +296,6 @@ def hardware_thread(end_event, hw_queue) -> None:
     msg.deviceState.maxTempC = all_comp_temp
 
     msg.deviceState.fanSpeedPercentDesired = fan_controller.update(all_comp_temp, onroad_conditions["ignition"])
-    # C3XL clones can keep their fan powered after the Panda has requested 0%.
-    # Leave the supply enabled only while cooling is actually requested.
     if TICI:
       gpio_set(GPIO.SOM_ST_IO, int(msg.deviceState.fanSpeedPercentDesired > 0))
 

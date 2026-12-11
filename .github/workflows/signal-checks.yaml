@@ -1,7 +1,7 @@
 name: Signal integration checks
 on:
   push:
-    branches: [carrot-wip]
+    branches: [carrot-wip, ssikssik-pilot]
     paths:
       - 'opendbc_repo/**'
       - 'openpilot/cereal/log.capnp'
@@ -55,7 +55,6 @@ jobs:
             opendbc_repo/opendbc/safety/tests/test_tesla.py \
             opendbc_repo/opendbc/safety/tests/test_tesla_turn_signals.py \
             openpilot/selfdrive/car/tests/test_tesla_turn_signals.py \
-            openpilot/selfdrive/car/tests/test_tesla_signal_card.py \
             openpilot/selfdrive/car/tests/test_tesla_lane_signals.py \
             openpilot/selfdrive/controls/tests/test_tesla_auto_signal_intent.py \
             openpilot/selfdrive/controls/tests/test_tesla_turn_journey.py \

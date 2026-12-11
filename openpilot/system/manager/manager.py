@@ -191,10 +191,6 @@ def manager_thread(update_status: UpdateStatus) -> None:
     ignore.append("pandad")
   ignore += [x for x in os.getenv("BLOCK", "").split(",") if len(x) > 0]
 
-  if params.get_bool("HardwareC3xLite"):
-    ignore += ["micd", "soundd", "loggerd"]
-    params.put_bool("RecordAudio", False)
-
   sm = messaging.SubMaster(['deviceState', 'carParams', 'pandaStates', 'selfdriveState', 'modelV2', 'carState'], poll='deviceState')
   pm = messaging.PubMaster(['managerState'])
   xiaoge_startup = XiaogeStartupGate()

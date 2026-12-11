@@ -1,10 +1,7 @@
-from types import SimpleNamespace
-
 import pytest
 
 from opendbc.can import CANPacker
 from opendbc.car import gen_empty_fingerprint, structs
-from opendbc.car.tesla.carstate import CarState
 from opendbc.car.tesla.interface import CarInterface
 from opendbc.car.tesla.traffic_control import TeslaTrafficControl
 from opendbc.car.tesla.values import CAR, TeslaFlags
@@ -83,39 +80,13 @@ def test_older_green_cannot_replace_red_and_same_stamp_conflict_is_invalid(obser
   assert not published(observer).valid
 
 
-@pytest.mark.parametrize("candidate", [CAR.TESLA_MODEL_3, CAR.TESLA_MODEL_Y, CAR.TESLA_MODEL_X])
-@pytest.mark.parametrize("enabled", [False, True])
-@pytest.mark.parametrize("longitudinal", [False, True])
-def test_startup_switch_is_scoped_without_new_panda_permission(monkeypatch, candidate, enabled, longitudinal):
-  def get_params():
-    if candidate == CAR.TESLA_MODEL_X:
-      return CarInterface._get_params(structs.CarParams(carFingerprint=candidate), candidate,
-                                      gen_empty_fingerprint(), [], longitudinal, False, False)
-    return CarInterface.get_params(candidate, gen_empty_fingerprint(), [], longitudinal, False, False)
-
-  monkeypatch.setattr("opendbc.car.tesla.interface.Params", lambda: SimpleNamespace(
-    get_bool=lambda key: enabled if key == "TeslaCanTrafficStop" else False))
-  cp = get_params()
-  assert bool(cp.flags & TeslaFlags.CAN_TRAFFIC_STOP) == (
-    enabled and longitudinal and candidate in (CAR.TESLA_MODEL_3, CAR.TESLA_MODEL_Y))
-  before = cp.safetyConfigs[0].safetyParam
-  monkeypatch.setattr("opendbc.car.tesla.interface.Params", lambda: SimpleNamespace(get_bool=lambda key: False))
-  original = get_params()
-  assert original.safetyConfigs[0].safetyParam == before
-  cs = CarState(cp)
-  assert (cs.traffic_control is not None) == bool(cp.flags & TeslaFlags.CAN_TRAFFIC_STOP)
-
-
-def test_production_interface_observes_app_without_modifying_other_parsers(monkeypatch):
+def test_traffic_observer_preserves_other_parsers(monkeypatch):
   monkeypatch.setattr("opendbc.car.tesla.traffic_control.boot_time_ns", lambda: N)
   monkeypatch.setattr("opendbc.car.tesla.carstate.time.clock_gettime_ns", lambda clock: N)
-  monkeypatch.setattr("opendbc.car.tesla.interface.Params", lambda: SimpleNamespace(
-    get_bool=lambda key: key == "TeslaCanTrafficStop"))
   cp = CarInterface.get_params(CAR.TESLA_MODEL_Y, gen_empty_fingerprint(), [], True, False, False)
+  original = CarInterface(cp.as_reader().as_builder())
+  cp.flags |= TeslaFlags.CAN_TRAFFIC_STOP.value
   interface = CarInterface(cp)
-  original_cp = cp.as_reader().as_builder()
-  original_cp.flags = int(cp.flags) & ~int(TeslaFlags.CAN_TRAFFIC_STOP)
-  original = CarInterface(original_cp)
   before = original.update([(N, [(0x25D, frame(), 2)])])
   state = interface.update([(N, [(0x25D, frame(), 2)])])
   assert state.teslaTrafficControl.valid

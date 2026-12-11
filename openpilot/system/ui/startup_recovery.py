@@ -35,11 +35,7 @@ ERROR_KO = '시작 오류 · 누르면 다음 내용'
 
 
 def device_size():
-  try:
-    model = Path('/sys/firmware/devicetree/base/model').read_text().strip('\x00\n').lower()
-  except OSError:
-    model = ''
-  return (2160, 1080) if model in ('comma tici', 'comma tizi', 'comma c3', 'comma c3x') else (536, 240)
+  return (536, 240)
 
 
 def wake_display():

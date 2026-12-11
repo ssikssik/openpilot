@@ -18,8 +18,7 @@ import urllib.request
 
 
 EXPECTED_AGNOS_VERSION = "19.6"
-SUPPORTED_DEVICE_TYPES = frozenset(("c3", "tici", "tizi", "mici"))
-C3_DEVICE_TYPES = frozenset(("c3", "tici"))
+SUPPORTED_DEVICE_TYPES = frozenset(("mici",))
 RELEASE_TAG = "usbpd-test-v3-agnos19.6"
 RELEASE_BASE = f"https://github.com/ajouatom/agnos-builder/releases/download/{RELEASE_TAG}"
 ENSURE_REBOOT_REQUIRED = 10
@@ -33,7 +32,6 @@ DEVICE_MODEL_PATH = Path("/sys/firmware/devicetree/base/model")
 PSTORE_PATH = Path("/sys/fs/pstore")
 REPO_ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_MANIFEST_PATH = REPO_ROOT / "openpilot/system/hardware/tici/agnos.json"
-C3_MANIFEST_PATH = REPO_ROOT / "openpilot/system/hardware/tici/agnos-tici.json"
 
 
 class TrialError(Exception):
@@ -72,16 +70,16 @@ def device_type() -> str:
 def require_supported_device() -> str:
   actual = device_type()
   if actual not in SUPPORTED_DEVICE_TYPES:
-    raise TrialError(f"이 커널은 C3/C3 clone/C3X/C4 전용입니다. 현재 장치: {actual}")
+    raise TrialError(f"이 커널은 C4 전용입니다. 현재 장치: {actual}")
   return actual
 
 
 def boot_asset(device: str) -> str:
-  return "boot-c3-c3clone.img" if device in C3_DEVICE_TYPES else "boot-c3x-c4.img"
+  return "boot-c3x-c4.img"
 
 
 def manifest_path(device: str) -> Path:
-  return C3_MANIFEST_PATH if device in C3_DEVICE_TYPES else DEFAULT_MANIFEST_PATH
+  return DEFAULT_MANIFEST_PATH
 
 
 def release_paths(device: str) -> tuple[str, str, Path, Path]:

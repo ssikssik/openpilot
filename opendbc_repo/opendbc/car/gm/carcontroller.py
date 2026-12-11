@@ -81,17 +81,6 @@ class CarController(CarControllerBase):
 
   def update(self, CC, CS, now_nanos):
 
-    if self.frame % 50 == 0:
-      params = Params()
-      steerMax = params.get_int("CustomSteerMax")
-      steerDeltaUp = params.get_int("CustomSteerDeltaUp")
-      steerDeltaDown = params.get_int("CustomSteerDeltaDown")
-      if steerMax > 0:
-        self.params.STEER_MAX = steerMax
-      if steerDeltaUp > 0:
-        self.params.STEER_DELTA_UP = steerDeltaUp
-      if steerDeltaDown > 0:
-        self.params.STEER_DELTA_DOWN = steerDeltaDown
     self.long_pitch = Params().get_bool("LongPitch")
     self.use_ev_tables = Params().get_bool("EVTable")
 

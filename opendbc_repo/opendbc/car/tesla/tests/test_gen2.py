@@ -1,6 +1,5 @@
 import unittest
 from itertools import product
-from unittest.mock import patch
 
 from opendbc.can import CANPacker
 from opendbc.car import Bus, gen_empty_fingerprint, structs
@@ -21,16 +20,14 @@ def gen2_fingerprint(vehicle_bus=True):
 
 class TestTeslaGen2(unittest.TestCase):
   def params(self, fp, candidate=CAR.TESLA_MODEL_Y, long=False):
-    with patch('opendbc.car.tesla.interface.Params') as params:
-      params.return_value.get_bool.return_value = False
-      if candidate == CAR.TESLA_MODEL_X:
-        # Model X has no torque-table entry in the baseline. Exercise its Tesla
-        # configuration directly without claiming full platform support.
-        cp = CarInterface.get_std_params(CAR.TESLA_MODEL_Y)
-        cp.carFingerprint = candidate
-        cp.steerRatio = candidate.config.specs.steerRatio
-        return CarInterface._get_params(cp, candidate, fp, [], long, False, False)
-      return CarInterface.get_params(candidate, fp, [], long, False, False)
+    if candidate == CAR.TESLA_MODEL_X:
+      # Model X has no torque-table entry in the baseline. Exercise its Tesla
+      # configuration directly without claiming full platform support.
+      cp = CarInterface.get_std_params(CAR.TESLA_MODEL_Y)
+      cp.carFingerprint = candidate
+      cp.steerRatio = candidate.config.specs.steerRatio
+      return CarInterface._get_params(cp, candidate, fp, [], long, False, False)
+    return CarInterface.get_params(candidate, fp, [], long, False, False)
 
   def test_detection_requires_supported_model_bus_length_and_body_protocol(self):
     for candidate, bus, size, legacy_body, new_body in product(CAR, (0, 1, 2), (3, 7, 8), (False, True), (False, True)):
@@ -115,9 +112,7 @@ class TestTeslaGen2(unittest.TestCase):
       with self.subTest(gen2=gen2, long=long):
         fp = gen2_fingerprint() if gen2 else gen_empty_fingerprint()
         fw = [structs.CarParams.CarFw(ecu=structs.CarParams.Ecu.eps, fwVersion=FSD_14_FW[CAR.TESLA_MODEL_Y][0])]
-        with patch('opendbc.car.tesla.interface.Params') as params:
-          params.return_value.get_bool.return_value = False
-          cp = CarInterface.get_params(CAR.TESLA_MODEL_Y, fp, fw, long, False, False)
+        cp = CarInterface.get_params(CAR.TESLA_MODEL_Y, fp, fw, long, False, False)
         self.assertTrue(cp.flags & TeslaFlags.FSD_14)
         expected = TeslaSafetyFlags.FSD_14 | (TeslaSafetyFlags.HW4_GEN2 if gen2 else 0) | (TeslaSafetyFlags.LONG_CONTROL if long else 0)
         self.assertEqual(cp.safetyConfigs[0].safetyParam, expected)

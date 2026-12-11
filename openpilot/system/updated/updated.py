@@ -220,17 +220,8 @@ def handle_agnos_update() -> None:
   set_offroad_alert("Offroad_NeosUpdate", True)
 
   manifest_path = os.path.join(OVERLAY_MERGED, "openpilot/system/hardware/tici/agnos.json")
-  try:
-    with open("/sys/firmware/devicetree/base/model") as f:
-      model = f.read().replace("\x00", "").strip().lower().removeprefix("comma ")
-    print(f"[agnos] device model: {model}", flush=True)
-
-    if model in ("c3", "tici"):
-      manifest_path = os.path.join(OVERLAY_MERGED, "openpilot/system/hardware/tici/agnos-tici.json")
-      print(f"[agnos] manifest_path: {manifest_path}", flush=True)
-  except OSError as e:
-    print(f"[agnos] model read failed: {e}", flush=True)
-    pass
+  if HARDWARE.get_device_type() != "mici":
+    raise RuntimeError("ssikssik-pilot AGNOS updates require comma four")
   target_slot_number = get_target_slot_number()
   flash_agnos_update(manifest_path, target_slot_number, cloudlog)
   set_offroad_alert("Offroad_NeosUpdate", False)
@@ -252,9 +243,6 @@ class Updater:
     b: str | None = self.params.get("UpdaterTargetBranch")
     if b is None:
       b = self.get_branch(BASEDIR)
-    b = {
-      ("tizi", "release3"): "release-tizi",
-    }.get((HARDWARE.get_device_type(), b), b)
     return b
 
   @property

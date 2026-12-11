@@ -451,8 +451,6 @@ class CarController(CarControllerBase):
     self.enable_corner_radar = 0
     self.paddle_mode = Params().get_int("PaddleMode")
 
-    self.steerDeltaUpOrg = self.steerDeltaUp = self.steerDeltaUpLC = self.params.STEER_DELTA_UP
-    self.steerDeltaDownOrg = self.steerDeltaDown = self.steerDeltaDownLC = self.params.STEER_DELTA_DOWN
 
   def stalk_blinkers(self, CS):
     # BlinkerStalkTest 1/2 hold the lever, 3/4 replay GV80's momentary tap. Both start with the BLINKER_TAP edge.
@@ -867,40 +865,14 @@ class CarController(CarControllerBase):
     if self.frame % 50 == 0:
       params = Params()
       self.max_angle_frames = params.get_int("MaxAngleFrames")
-      self.steer_angle_test = params.get_int("SteerAngleTest")
-      self.spas_steer_test = params.get_int("SpasSteerTest")
-      self.spas_steer_assist = params.get_int("SpasSteerAssist")
+      if self.CP.carFingerprint != CAR.KIA_EV4:
+        self.steer_angle_test = params.get_int("SteerAngleTest")
+        self.spas_steer_test = params.get_int("SpasSteerTest")
+        self.spas_steer_assist = params.get_int("SpasSteerAssist")
       self.shudder_damping = params.get_int("EV4ShudderDamping")
       self.hazard_test = params.get_int("CanfdHazardTest")
       if self.hazard_test != 3:
         self.hazard_shot_sent = False  # at 0 the update() gate skips aprk_blinkers, so 0 then 3 must reset here
-      steerMax = params.get_int("CustomSteerMax")
-      steerDeltaUp = params.get_int("CustomSteerDeltaUp")
-      steerDeltaDown = params.get_int("CustomSteerDeltaDown")
-      steerDeltaUpLC = params.get_int("CustomSteerDeltaUpLC")
-      steerDeltaDownLC = params.get_int("CustomSteerDeltaDownLC")
-      if steerMax > 0:
-        self.params.STEER_MAX = steerMax
-      if steerDeltaUp > 0:
-        self.steerDeltaUp = steerDeltaUp
-        #self.params.ANGLE_TORQUE_UP_RATE = steerDeltaUp
-      else:
-        self.steerDeltaUp = self.steerDeltaUpOrg
-      if steerDeltaDown > 0:
-        self.steerDeltaDown = steerDeltaDown
-        #self.params.ANGLE_TORQUE_DOWN_RATE = steerDeltaDown
-      else:
-        self.steerDeltaDown = self.steerDeltaDownOrg
-
-      if steerDeltaUpLC > 0:
-        self.steerDeltaUpLC = steerDeltaUpLC
-      else:
-        self.steerDeltaUpLC = self.steerDeltaUp
-      if steerDeltaDownLC > 0:
-        self.steerDeltaDownLC = steerDeltaDownLC
-      else:
-        self.steerDeltaDownLC = self.steerDeltaDown
-
       self.soft_hold_mode = 1 if params.get_int("AutoCruiseControl") > 1 else 2
       self.depart_jerk = params.get_int("StopGoLongAssist") >= 2
       if self.canfd_stopping is not None:
@@ -934,13 +906,6 @@ class CarController(CarControllerBase):
 
     actuators = CC.actuators
     hud_control = CC.hudControl
-
-    if hud_control.modelDesire in [3,4]:
-      self.params.STEER_DELTA_UP = self.steerDeltaUpLC
-      self.params.STEER_DELTA_DOWN = self.steerDeltaDownLC
-    else:
-      self.params.STEER_DELTA_UP = self.steerDeltaUp
-      self.params.STEER_DELTA_DOWN = self.steerDeltaDown
 
     angle_control = self.CP.flags & HyundaiFlags.ANGLE_CONTROL
 

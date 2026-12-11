@@ -324,11 +324,7 @@ def result_from_log(job: Dict[str, Any], rc: int, **extra: Any) -> Dict[str, Any
 # Branch listing utilities (shared by job + sync git_branch_list)
 # -----------------------
 def get_branch_prefix() -> str:
-  try:
-    from openpilot.system.hardware import HARDWARE
-    return "c4" if HARDWARE.get_device_type() == "mici" else "c3"
-  except Exception:
-    return "c3"
+  return "c4"
 
 
 def parse_remote_urls(remote_urls_out: str) -> dict[str, str]:

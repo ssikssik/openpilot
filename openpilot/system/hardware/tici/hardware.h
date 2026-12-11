@@ -22,8 +22,6 @@ public:
 
   static cereal::InitData::DeviceType get_device_type() {
     static const std::map<std::string, cereal::InitData::DeviceType> device_map = {
-      {"tici", cereal::InitData::DeviceType::TICI},
-      {"tizi", cereal::InitData::DeviceType::TIZI},
       {"mici", cereal::InitData::DeviceType::MICI}
     };
     static const auto it = device_map.find(get_name());
@@ -53,12 +51,6 @@ public:
   }
 
   static void set_ir_power(int percent) {
-    auto device = get_device_type();
-    if (device == cereal::InitData::DeviceType::TICI ||
-        device == cereal::InitData::DeviceType::TIZI) {
-      return;
-    }
-
     int value = util::map_val(std::clamp(percent, 0, 100), 0, 100, 0, 300);
     std::ofstream("/sys/class/leds/led:switch_2/brightness") << 0 << "\n";
     std::ofstream("/sys/class/leds/led:torch_2/brightness") << value << "\n";

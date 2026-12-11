@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 import gc
 
-from openpilot.system.hardware import HARDWARE, TICI
+from openpilot.system.hardware import TICI
 from openpilot.common.realtime import set_core_affinity
 from openpilot.common.display_scheduling import DisplayScheduler
 from openpilot.selfdrive.ui.carrot_ui_sched import ensure_ui_sched_other
@@ -16,9 +16,8 @@ BIG_UI = gui_app.big_ui()
 
 def main():
   # Allow onroad UI (SCHED_OTHER/nice19) to spill from core6 onto little cores
-  # on both C3/C3X and C4; only C3/C3X may also use core7.
-  c3 = TICI and HARDWARE.get_device_type() in ('tici', 'tizi')
-  scheduler = DisplayScheduler(6, enabled=TICI, include_little=TICI, extra_onroad_cores=(7,) if c3 else ())
+  # on comma four.
+  scheduler = DisplayScheduler(6, enabled=TICI, include_little=TICI)
   # GC는 계속 끈다 — 기존 config_realtime_process가 하던 GC pause(프레임
   # 히치) 방지는 유지해야 한다.
   gc.disable()

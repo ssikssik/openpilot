@@ -39,7 +39,7 @@ def _summary(snapshot: dict, age_ms: int | None) -> dict:
 
 def main() -> int:
   parser = argparse.ArgumentParser(description="RealtimeBroker standalone runner")
-  parser.add_argument("--repo-flavor", default="c3")
+  parser.add_argument("--repo-flavor", default="c4")
   parser.add_argument("--interval-ms", type=int, default=200)
   parser.add_argument("--iterations", type=int, default=0, help="0 means forever")
   args = parser.parse_args()

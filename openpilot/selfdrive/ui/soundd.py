@@ -15,7 +15,6 @@ from openpilot.common.swaglog import cloudlog
 from openpilot.selfdrive.car.openpilot_toggle import CruiseMainOpenpilotToggle
 
 from openpilot.system import micd
-from openpilot.system.hardware import HARDWARE
 
 SAMPLE_RATE = 48000
 SAMPLE_BUFFER = 4096 # (approx 100ms)
@@ -28,9 +27,6 @@ AMBIENT_DB = 24 # DB where MIN_VOLUME is applied
 DB_SCALE = 30 # AMBIENT_DB + DB_SCALE is where MAX_VOLUME is applied
 
 VOLUME_BASE = 20
-if HARDWARE.get_device_type() == "tizi":
-  AMBIENT_DB = 30
-  VOLUME_BASE = 10
 
 AudibleAlert = car.CarControl.HUDControl.AudibleAlert
 ButtonType = car.CarState.ButtonEvent.Type
@@ -77,11 +73,6 @@ sound_list: dict[int, tuple[str, int | None, float]] = {
   AudibleAlert.radarCutin: ("prompt.wav", 1, MAX_VOLUME),
   AudibleAlert.systemReady: ("prompt.wav", 1, MAX_VOLUME),
 }
-if HARDWARE.get_device_type() == "tizi":
-  sound_list.update({
-    AudibleAlert.engage: ("engage_tizi.wav", 1, float(Params().get_int("SoundVolumeAdjustEngage"))/100.),
-    AudibleAlert.disengage: ("disengage_tizi.wav", 1, float(Params().get_int("SoundVolumeAdjustEngage"))/100.),
-  })
 
 def _param_string(value) -> str:
   if isinstance(value, (bytes, bytearray, memoryview)):

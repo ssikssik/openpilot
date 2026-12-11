@@ -43,8 +43,6 @@ PC 오프라인 핫픽스로 기록한 카드의 실물 첫 부팅 시험은 아
 
 ### 지원 장치
 
-- comma three(C3)
-- comma 3X(C3X)
 - comma four(C4)
 
 일부 비정품·클론 장치에도 제한적인 호환성을 제공하지만 하드웨어 구성과 품질이 일정하지 않습니다. 특히 운전자용 카메라가 없거나 정상적으로 지원되지 않는 장치가 있으므로 이러한 구성은 권장하지 않으며, 장치별 호환성과 Driver Monitoring 동작을 보장하지 않습니다.
@@ -134,8 +132,6 @@ A prebuilt `carrot` branch is also public, but it is not actively maintained. Th
 
 ### Supported devices
 
-- comma three (C3)
-- comma 3X (C3X)
 - comma four (C4)
 
 Limited compatibility is provided for some non-genuine or clone devices, but their hardware configuration and quality are not consistent. Some do not have a usable driver-facing camera. These configurations are not recommended, and device compatibility or Driver Monitoring operation is not guaranteed.
@@ -225,8 +221,6 @@ i.carrotpilot.app/carrot-wip
 
 ### 支持设备
 
-- comma three (C3)
-- comma 3X (C3X)
 - comma four (C4)
 
 部分非原厂或克隆设备也提供有限兼容性，但其硬件配置和质量并不一致。特别是部分设备没有可用的驾驶员正视摄像头，或者其摄像头支持不正常。这些配置不推荐使用，也不保证设备兼容性或 Driver Monitoring 行为。

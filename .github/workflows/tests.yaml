@@ -4,6 +4,7 @@ on:
   push:
     branches:
       - carrot-wip
+      - ssikssik-pilot
   #pull_request:
   workflow_dispatch:
   workflow_call:
@@ -22,7 +23,7 @@ env:
 
 jobs:
   comma_connect:
-    name: comma Connect offline policy and C3 modem
+    name: comma Connect offline policy
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7
@@ -33,7 +34,6 @@ jobs:
       - run: >-
           python -m pytest -q -c /dev/null --confcutdir=openpilot/system/tests
           openpilot/system/tests/test_comma_connect.py
-          openpilot/system/tests/test_c3_modem.py
           openpilot/system/tests/test_setup_download.py
           openpilot/system/tests/test_agnos_download_cache.py
           openpilot/common/tests/test_repo_update.py
@@ -121,13 +121,12 @@ jobs:
         run: scons
       - name: Execute the SCons-built internal model and camera warps
         run: SEND_RAW_PRED=1 python tools/modeld/check_internal_model.py "$(python -c 'from openpilot.common.internal_model_catalog import pkl_path; print(pkl_path())')"
-      - name: Check native offline cloud boundaries and C3 modem routing
+      - name: Check native offline cloud boundaries
         env:
           NATIVE_DEVICE_TESTS: '1'
         run: >-
           python -m pytest -o addopts='' -q
           openpilot/system/tests/test_comma_connect_native.py
-          openpilot/system/tests/test_c3_modem.py
           openpilot/system/athena/tests/test_registration.py
       - name: Check Tesla stop solver, gesture and shared defaults
         run: |
@@ -270,8 +269,7 @@ jobs:
             opendbc_repo/opendbc/car/volkswagen/tests/test_volkswagen.py::test_golf_mk7_wheel_speed_update \
             opendbc_repo/opendbc/car/hyundai/tests/test_stopping.py \
             opendbc_repo/opendbc/car/hyundai/tests/test_jerk.py \
-            openpilot/selfdrive/controls/tests/test_desire_helper.py \
-            openpilot/system/tests/test_c3_agnos_manifest.py
+            openpilot/selfdrive/controls/tests/test_desire_helper.py
 
   model_web:
     name: Model and Bluetooth web controls

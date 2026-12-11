@@ -1,5 +1,6 @@
 """Offline signal checks: real schemas/CAN/safety, isolated settings and no IPC."""
 import ast
+import os
 import sys
 import types
 from pathlib import Path
@@ -11,8 +12,7 @@ sys.path[:0] = [str(ROOT), str(ROOT / 'opendbc_repo'), str(ROOT / 'tools/jetlink
 class IsolatedParams:
   """Only the documented defaults used by vehicle fixtures; never device IO."""
   def get_bool(self, key):
-    assert key in {'TeslaAutoTurnSignals', 'TeslaManualLaneSignals', 'TeslaModelDesireSignals', 'TeslaModelPathSignals',
-                   'TeslaCanTrafficStop', 'NNFF', 'NNFFLite', 'DisableMinSteerSpeed'}, key
+    assert key == 'DisableMinSteerSpeed', key
     return False
 
   def put_int(self, key, value):
@@ -44,7 +44,7 @@ def main():
   messaging.log_from_bytes = scope['log_from_bytes']
   sys.modules[messaging.__name__] = messaging
   import pytest
-  return pytest.main(['-c', '/dev/null' if sys.platform == 'linux' else 'NUL', '--rootdir=.',  # noqa: TID251 - fresh process, one invocation
+  return pytest.main(['-c', os.devnull, '--rootdir=.',  # noqa: TID251 - fresh process, one invocation
                       '--noconftest', '-q', *sys.argv[1:]])
 
 

@@ -4,7 +4,7 @@ import os
 import socket
 import subprocess
 import time
-from functools import cached_property, lru_cache
+from functools import lru_cache
 from pathlib import Path
 
 from openpilot.cereal import log
@@ -15,7 +15,6 @@ from openpilot.system.hardware.base import HardwareBase, LPABase, ThermalConfig,
 from openpilot.system.hardware.tici import iwlist
 from openpilot.system.hardware.tici.lpa import TiciLPA
 from openpilot.system.hardware.tici.pins import GPIO
-from openpilot.system.hardware.tici.amplifier import Amplifier
 
 MODEM_STATE_PATH = "/dev/shm/modem"
 CPU_THERMAL_CAP_KHZ = "1689600"
@@ -34,11 +33,6 @@ GPU_CLOCK_MODE_UNLOCK = 2
 
 NetworkType = log.DeviceState.NetworkType
 NetworkStrength = log.DeviceState.NetworkStrength
-
-
-def is_c3x_lite() -> bool:
-  from openpilot.common.params import Params
-  return Params().get_bool("HardwareC3xLite")
 
 
 def affine_irq(val, action):
@@ -78,72 +72,7 @@ def get_default_route_iface():
   return min(routes)[1] if routes else None
 
 class Tici(HardwareBase):
-  @cached_property
-  def amplifier(self):
-    # C3X Lite has no audio output hardware. Avoid probing the missing
-    # amplifier, since the normal I2C retry backoff delays startup.
-    if self.get_device_type() == "mici" or is_c3x_lite():
-      return None
-    return Amplifier()
-
-  def _get_qmi_modem_state(self) -> dict:
-    import dbus
-
-    service = "org.freedesktop.ModemManager1"
-    modem_interface = service + ".Modem"
-    bus = dbus.SystemBus()
-    manager = bus.get_object(service, "/org/freedesktop/ModemManager1", introspect=False)
-    objects = dbus.Interface(manager, "org.freedesktop.DBus.ObjectManager").GetManagedObjects(timeout=0.5)
-    modem = next((interfaces for interfaces in objects.values() if modem_interface in interfaces), {})
-    if not modem:
-      return {}
-
-    props = modem[modem_interface]
-    cellular = modem.get(modem_interface + ".Modem3gpp", {})
-    sim_path = props.get("Sim", "/")
-    state = int(props.get("State", 0))
-    access = int(props.get("AccessTechnologies", 0))
-    # ModemManager MMModemAccessTechnology bit flags.
-    network = "lte" if access & (1 << 14) else "utran" if access & 0x3e0 else "gsm" if access & 0x1e else ""
-    result = {
-      "connected": state == 11,
-      "state": {-1: "FAILED", 0: "UNKNOWN", 1: "INITIALIZING", 2: "LOCKED", 3: "DISABLED", 4: "DISABLING",
-                5: "ENABLING", 6: "ENABLED", 7: "SEARCHING", 8: "REGISTERED", 9: "DISCONNECTING",
-                10: "CONNECTING", 11: "CONNECTED"}.get(state, "UNKNOWN"),
-      "network_type": network,
-      "operator": str(cellular.get("OperatorName", "")),
-      "signal_quality": int(props.get("SignalQuality", (0, False))[0]),
-      "imei": str(props.get("EquipmentIdentifier", "")),
-      "modem_version": str(props.get("Revision", "")),
-      "sim_state": "ABSENT",
-    }
-    if sim_path != "/":
-      # A present SIM can still require a PIN/PUK, even when its properties are readable.
-      result["sim_state"] = {0: "UNKNOWN", 1: "READY", 2: "SIM PIN", 3: "SIM PIN2", 4: "SIM PUK", 5: "SIM PUK2"}.get(
-        int(props.get("UnlockRequired", 0)), "LOCKED")
-      try:
-        sim = bus.get_object(service, sim_path, introspect=False)
-        sim_props = dbus.Interface(sim, "org.freedesktop.DBus.Properties").GetAll(service + ".Sim", timeout=0.5)
-        result.update(iccid=str(sim_props.get("SimIdentifier", "")),
-                      mcc_mnc=str(sim_props.get("OperatorIdentifier", "")))
-      except dbus.DBusException:
-        result["sim_state"] = "UNKNOWN"
-    for counter in ("tx_bytes", "rx_bytes"):
-      try:
-        result[counter] = int(Path("/sys/class/net/wwan0/statistics", counter).read_text())
-      except OSError:
-        pass
-    return result
-
   def get_modem_state(self) -> dict:
-    if self.get_device_type() == "tici":
-      import dbus
-
-      try:
-        return self._get_qmi_modem_state()
-      except dbus.DBusException:
-        return {}
-
     try:
       with open(MODEM_STATE_PATH) as f:
         return json.load(f)
@@ -177,9 +106,6 @@ class Tici(HardwareBase):
       return int(f.read())
 
   def set_ir_power(self, percent: int):
-    if self.get_device_type() == "tizi":
-      return
-
     value = int((percent / 100) * 300)
     with open("/sys/class/leds/led:switch_2/brightness", "w") as f:
       f.write("0\n")
@@ -374,12 +300,6 @@ class Tici(HardwareBase):
       return 0
 
   def set_power_save(self, powersave_enabled):
-    # amplifier, 100mW at idle
-    if self.amplifier is not None:
-      self.amplifier.set_global_shutdown(amp_disabled=powersave_enabled)
-      if not powersave_enabled:
-        self.amplifier.initialize_configuration(self.get_device_type())
-
     # *** CPU config ***
 
     # offline big cluster
@@ -494,9 +414,6 @@ class Tici(HardwareBase):
       return 0
 
   def initialize_hardware(self):
-    if self.amplifier is not None:
-      self.amplifier.initialize_configuration(self.get_device_type())
-
     # Allow hardwared to write engagement status to kmsg
     os.system("sudo chmod a+w /dev/kmsg")
 

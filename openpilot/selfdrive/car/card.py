@@ -26,15 +26,12 @@ from openpilot.selfdrive.car.card_diagnostics import invalid_can_messages, shoul
 from openpilot.selfdrive.car.cruise import VCruiseCarrot
 from openpilot.selfdrive.car.car_specific import MockCarState
 from openpilot.selfdrive.car.openpilot_toggle import CruiseMainOpenpilotToggle
-from openpilot.selfdrive.car.tesla_turn_signals import TeslaTurnSignals
 from openpilot.selfdrive.car.voice_indicator import NativeVoiceIndicator, native_indicator
-from openpilot.selfdrive.car.tesla_lane_signals import TeslaLaneSignals
 from openpilot.selfdrive.car.aprk_diag import AprkDiag, RESERVED as APRK_DIAG_RESERVED
 from openpilot.system.hardware import HARDWARE
 from openpilot.selfdrive.car.hyundai_kick import KickOutput
 from openpilot.selfdrive.carrot.bluetooth.model import CommandReader
 from openpilot.selfdrive.controls.lib.lateral_readiness import LateralStartupGate
-from openpilot.selfdrive.controls.lib.desire_lib.tesla_turn import turn_signal_context
 from openpilot.selfdrive.carrot.lane_type import marking as lane_marking
 from openpilot.selfdrive.carrot.xiaoge.xiaoge_vision import (
   XiaogeVisionResult,
@@ -143,13 +140,6 @@ class Car:
       safety_config = structs.CarParams.SafetyConfig()
       safety_config.safetyModel = structs.CarParams.SafetyModel.noOutput
       self.CP.safetyConfigs = [safety_config]
-    self.tesla_signals = TeslaTurnSignals.from_car_params(self.CP, enabled=self.params.get_bool("TeslaAutoTurnSignals"))
-    if self.CP.brand == "tesla":
-      self.tesla_signals.lane_assistance = TeslaLaneSignals(
-        manual=self.params.get_bool("TeslaManualLaneSignals"),
-        desire=self.params.get_bool("TeslaModelDesireSignals"), path=self.params.get_bool("TeslaModelPathSignals"))
-    self.tesla_signal_status = None if self.CP.brand == "tesla" else self.tesla_signals.status
-    self.tesla_signal_log_ns = 0
     stock_signal = native_indicator(self.CP)
     self.native_voice_indicator = NativeVoiceIndicator(stock_signal) if stock_signal else None
     self.kick_output = KickOutput(self.CP, self.params, event=cloudlog.event)
@@ -223,16 +213,6 @@ class Car:
     self.card_diag_stage_max_us = dict.fromkeys(self.card_diag_stage_names, 0)
     self.runtime_diagnostics = RuntimeDiagnostics('card', cloudlog.event, peak_metric='state_tail_ms')
 
-  def _log_tesla_signals(self, CS, now: int) -> None:
-    changed = self.tesla_signals.status != self.tesla_signal_status
-    if not changed and (self.tesla_signals.session is None or now - self.tesla_signal_log_ns < 1_000_000_000):
-      return
-    cloudlog.event("tesla_auto_turn_signal", **self.tesla_signals.diagnostics(now),
-                   driver_valid=CS.turnSignalDriverValid, driver_direction=CS.turnSignalDriverDirection,
-                   stalk_counts=(CS.leftBlinkerStalkCount, CS.rightBlinkerStalkCount))
-    self.tesla_signal_status = self.tesla_signals.status
-    self.tesla_signal_log_ns = now
-
   def remote_blinker_update(self, now):
     """Bluetooth remote -> Hyundai carcontroller. blinkerLeft/Right: remote_blinker 3 / 4 (one stock one-touch, any gear).
     hazard: toggles CanfdHazardTest, the Joongyu Lab hazard lights CAN test (0x1ea bit 104 where the camera sends 0x1ea, else SPAS2 BLINKER_CONTROL 1: carcontroller.aprk_blinkers).
@@ -278,17 +258,6 @@ class Car:
 
     self.sm.update(0)
     sm_done_ns = time.monotonic_ns()
-    if self.CP.brand == "tesla":
-      signal_now = can_list[-1][0] if REPLAY and can_list else time.clock_gettime_ns(getattr(time, "CLOCK_BOOTTIME", time.CLOCK_MONOTONIC))
-      self.tesla_signals.observe_driver(CS, signal_now)
-      self.tesla_signals.observe(can_list, signal_now)
-      urgent_sends = self.tesla_signals.take_sends(signal_now, cancel_only=True)
-      if urgent_sends:
-        self.can_callbacks[1](urgent_sends)
-      CS.autoTurnSignalDirection = self.tesla_signals.owned_direction
-      CS.autoTurnSignalReadyRequestId = self.tesla_signals.ready_request_id(signal_now)
-      CS.autoTurnSignalStatus = self.tesla_signals.status if self.CP.brand == "tesla" else ""
-      self._log_tesla_signals(CS, signal_now)
     if self.sm.updated['customReservedRawData0']:
       try:
         self.xiaoge_vision_result = parse_xiaoge_vision_payload(bytes(self.sm['customReservedRawData0']))
@@ -480,20 +449,6 @@ class Car:
       if self.aprk_diag.busy:
         can_sends = [m for m in can_sends if m[0] not in APRK_DIAG_RESERVED]
       can_sends = self.kick_output.isolate(can_sends, model_v2, time.monotonic())
-      if self.tesla_signals.configured:
-        fresh = all(self.sm.seen[s] and self.sm.alive[s] and self.sm.valid[s] and
-                    0 <= time.monotonic() - self.sm.recv_time[s] <= 0.2 for s in ('carControl', 'modelV2'))
-        signal_now = now_nanos if REPLAY else time.clock_gettime_ns(getattr(time, "CLOCK_BOOTTIME", time.CLOCK_MONOTONIC))
-        turn_hold_allowed = False
-        if lateral_ready and not impact_reboot and not CC.latActive:
-          turn_hold_allowed, _ = turn_signal_context(self.sm, CS, time.monotonic(), signal_now, self.params.get_bool("AlwaysLateral"))
-        lamp_intent = self.tesla_signals.lane_assistance.update(
-          CS, CC, self.sm['modelV2'], self.xiaoge_vision_result, time.monotonic_ns(),
-          allowed=fresh and lateral_ready and not impact_reboot and not CS.cruiseCancelState,
-          busy=bool(self.sm['modelV2'].meta.autoTurnSignalDirection.raw) or
-               (self.tesla_signals.session is not None and not self.tesla_signals.session.lamp_only))
-        can_sends.extend(self.tesla_signals.update(CS, CC, self.sm['modelV2'].meta, fresh, signal_now,
-                                                 turn_hold_allowed=turn_hold_allowed, lamp_intent=lamp_intent))
       apply_done_ns = time.monotonic_ns()
       self.pm.send('sendcan', can_list_to_can_capnp(can_sends, msgtype='sendcan', valid=CS.canValid))
       sendcan_done_ns = time.monotonic_ns()

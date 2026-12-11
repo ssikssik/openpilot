@@ -469,29 +469,10 @@ inline static std::unordered_map<std::string, ParamKeyAttributes> keys = {
 
     {"CameraOffset", {PERSISTENT, INT, "0"}},
 
-    {"LateralTorqueCustom", {PERSISTENT, INT, "0"}},
-    {"LateralTorqueAccelFactor", {PERSISTENT, INT, "2500"}},
-    {"LateralTorqueFriction", {PERSISTENT, INT, "100"}},
-    {"LateralTorqueKpV", {PERSISTENT, INT, "100"}},
-    {"LateralTorqueKiV", {PERSISTENT, INT, "10"}},
-    {"LateralTorqueKf", {PERSISTENT, INT, "100"}},
-    {"LateralTorqueKd", {PERSISTENT, INT, "0"}},
 
-    {"CustomSteerMax", {PERSISTENT, INT, "0"}},
-    {"CustomSteerDeltaUp", {PERSISTENT, INT, "0"}},
-    {"CustomSteerDeltaDown", {PERSISTENT, INT, "0"}},
-    {"CustomSteerDeltaUpLC", {PERSISTENT, INT, "0"}},
-    {"CustomSteerDeltaDownLC", {PERSISTENT, INT, "0"}},
 
     {"SpeedFromPCM", {PERSISTENT, INT, "2"}},
     {"MaxTimeOffroadMin", {PERSISTENT, INT, "60"}},
-    {"TeslaWakeOnCAN", {PERSISTENT, BOOL, "1"}},
-    {"TeslaAutoTurnSignals", {PERSISTENT, BOOL, "0"}},
-    {"TeslaAutoSpeedLimit", {PERSISTENT, BOOL, "0"}},
-    {"TeslaCanTrafficStop", {PERSISTENT, BOOL, "0"}},
-    {"TeslaManualLaneSignals", {PERSISTENT, BOOL, "0"}},
-    {"TeslaModelDesireSignals", {PERSISTENT, BOOL, "0"}},
-    {"TeslaModelPathSignals", {PERSISTENT, BOOL, "0"}},
 
     {"DisableDM", {PERSISTENT, INT, "0"}},  // retired; read only for one-time streaming migration
     {"DriverMonitoringEnabled", {PERSISTENT, BOOL, "1"}},
@@ -520,12 +501,9 @@ inline static std::unordered_map<std::string, ParamKeyAttributes> keys = {
     {"SoftRestartTriggered", {CLEAR_ON_MANAGER_START, INT}},
 
     {"DevicePosition", {CLEAR_ON_MANAGER_START, STRING}},
-    {"NNFF", {PERSISTENT, INT, "0"}},
-    {"NNFFLite", {PERSISTENT, INT, "0"}},
     {"NNFFModelName", {CLEAR_ON_OFFROAD_TRANSITION, STRING}},
 
     {"CommaPedalEnabled", {PERSISTENT, INT, "0"}},
-    {"HardwareC3xLite", {PERSISTENT, INT, "0"}},
     {"CpuClockMode", {PERSISTENT, INT, "0"}},
     {"GpuClockMode", {PERSISTENT, INT, "0"}},
     {"ShareData", {PERSISTENT, INT, "0"}},

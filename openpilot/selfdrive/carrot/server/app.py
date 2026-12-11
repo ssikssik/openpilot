@@ -94,7 +94,7 @@ async def on_startup(app: web.Application) -> None:
   # outside the compact HUD/overlay relay.
   try:
     broker = RealtimeBroker(
-      repo_flavor="c3",
+      repo_flavor="c4",
       include_optional=("navInstructionCarrot", "navRoute"),
       exclude_services=(
         "carState", "controlsState", "longitudinalPlan",

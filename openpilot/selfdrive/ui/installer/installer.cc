@@ -51,33 +51,14 @@ Font font_inter;
 Font font_roman;
 Font font_display;
 
-const bool tici_device = Hardware::get_device_type() == cereal::InitData::DeviceType::TICI ||
-                         Hardware::get_device_type() == cereal::InitData::DeviceType::TIZI;
-
-std::vector<std::string> tici_prebuilt_branches = {"release3", "release-tici", "release3-staging", "nightly", "nightly-dev"};
 std::string migrated_branch;
 
 void branchMigration() {
   migrated_branch = BRANCH_STR;
-  cereal::InitData::DeviceType device_type = Hardware::get_device_type();
-  if (device_type == cereal::InitData::DeviceType::TICI) {
-    if (std::find(tici_prebuilt_branches.begin(), tici_prebuilt_branches.end(), BRANCH_STR) != tici_prebuilt_branches.end()) {
-      migrated_branch = "release-tici";
-    } else if (BRANCH_STR == "master") {
-      migrated_branch = "master-tici";
-    }
-  } else if (device_type == cereal::InitData::DeviceType::TIZI) {
-    if (BRANCH_STR == "release3") {
-      migrated_branch = "release-tizi";
-    } else if (BRANCH_STR == "release3-staging") {
-      migrated_branch = "release-tizi-staging";
-    }
-  } else if (device_type == cereal::InitData::DeviceType::MICI) {
-    if (BRANCH_STR == "release3") {
-      migrated_branch = "release-mici";
-    } else if (BRANCH_STR == "release3-staging") {
-      migrated_branch = "release-mici-staging";
-    }
+  if (BRANCH_STR == "release3") {
+    migrated_branch = "release-mici";
+  } else if (BRANCH_STR == "release3-staging") {
+    migrated_branch = "release-mici-staging";
   }
 }
 
@@ -89,13 +70,7 @@ void run(const char* cmd) {
 void finishInstall() {
   BeginDrawing();
     ClearBackground(BLACK);
-    if (tici_device) {
-      const char *m = "Finishing install...";
-      int text_width = MeasureText(m, FONT_SIZE);
-      DrawTextEx(font_display, m, (Vector2){(float)(GetScreenWidth() - text_width)/2 + FONT_SIZE, (float)(GetScreenHeight() - FONT_SIZE)/2}, FONT_SIZE, 0, WHITE);
-    } else {
-      DrawTextEx(font_display, "finishing setup", (Vector2){12, 0}, 77, 0, (Color){255, 255, 255, (unsigned char)(255 * 0.9)});
-    }
+    DrawTextEx(font_display, "finishing setup", (Vector2){12, 0}, 77, 0, (Color){255, 255, 255, (unsigned char)(255 * 0.9)});
   EndDrawing();
   util::sleep_for(60 * 1000);
 }
@@ -103,20 +78,10 @@ void finishInstall() {
 void renderProgress(int progress) {
   BeginDrawing();
     ClearBackground(BLACK);
-    if (tici_device) {
-      DrawTextEx(font_inter, "Installing...", (Vector2){150, 290}, 110, 0, WHITE);
-      Rectangle bar = {150, 570, (float)GetScreenWidth() - 300, 72};
-      DrawRectangleRec(bar, (Color){41, 41, 41, 255});
-      progress = std::clamp(progress, 0, 100);
-      bar.width *= progress / 100.0f;
-      DrawRectangleRec(bar, (Color){70, 91, 234, 255});
-      DrawTextEx(font_inter, (std::to_string(progress) + "%").c_str(), (Vector2){150, 670}, 85, 0, WHITE);
-    } else {
-      DrawTextEx(font_display, "installing...", (Vector2){12, 0}, 77, 0, (Color){255, 255, 255, (unsigned char)(255 * 0.9)});
-      const std::string percent_str = std::to_string(progress) + "%";
-      DrawTextEx(font_inter, percent_str.c_str(), (Vector2){12, (float)(GetScreenHeight() - 154 + 20)}, 154, 0,
-                 (Color){255, 255, 255, (unsigned char)(255 * 0.9 * 0.65)});
-    }
+    DrawTextEx(font_display, "installing...", (Vector2){12, 0}, 77, 0, (Color){255, 255, 255, (unsigned char)(255 * 0.9)});
+    const std::string percent_str = std::to_string(progress) + "%";
+    DrawTextEx(font_inter, percent_str.c_str(), (Vector2){12, (float)(GetScreenHeight() - 154 + 20)}, 154, 0,
+               (Color){255, 255, 255, (unsigned char)(255 * 0.9 * 0.65)});
 
   EndDrawing();
 }
@@ -252,11 +217,7 @@ void cloneFinished(int exitCode) {
 }
 
 int main(int argc, char *argv[]) {
-  if (tici_device) {
-    InitWindow(2160, 1080, "Installer");
-  } else {
-    InitWindow(536, 240, "Installer");
-  }
+  InitWindow(536, 240, "Installer");
 
   font_inter = LoadFontFromMemory(".ttf", inter_ttf, inter_ttf_end - inter_ttf, FONT_SIZE, NULL, 0);
   font_roman = LoadFontFromMemory(".ttf", inter_light_ttf, inter_light_ttf_end - inter_light_ttf, FONT_SIZE, NULL, 0);

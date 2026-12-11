@@ -4,13 +4,13 @@ from openpilot.system.hardware.fan_controller import FanController
 
 ALL_CONTROLLERS = [FanController]
 
-def patched_controller(mocker, controller_class, device_type="tici"):
+def patched_controller(mocker, controller_class):
   mocker.patch("os.system", new=mocker.Mock())
-  return controller_class(2, device_type)
+  return controller_class(2)
 
 class TestFanController:
   def wind_up(self, controller, ignition=True):
-    for _ in range(1000):
+    for _ in range(5000):
       controller.update(100, ignition)
 
   def wind_down(self, controller, ignition=False):
@@ -39,7 +39,7 @@ class TestFanController:
   def test_limited(self, mocker, controller_class):
     controller = patched_controller(mocker, controller_class)
     self.wind_up(controller, True)
-    assert controller.update(100, True) == 100
+    assert controller.update(100, True) == 70
 
   @pytest.mark.parametrize("controller_class", ALL_CONTROLLERS)
   def test_windup_speed(self, mocker, controller_class):
@@ -47,16 +47,9 @@ class TestFanController:
     self.wind_down(controller, True)
     for _ in range(10):
       controller.update(90, True)
-    assert controller.update(90, True) >= 60
-
-  @pytest.mark.parametrize("device_type", ["tici", "tizi"])
-  def test_c3_temperature_feedforward(self, mocker, device_type):
-    controller = patched_controller(mocker, FanController, device_type)
-    assert controller.update(60, True) == 30
-    assert controller.update(80, True) >= 50
-    assert controller.update(90, True) >= 75
+    assert controller.update(90, True) == 30
 
   def test_mici_keeps_current_profile(self, mocker):
-    controller = patched_controller(mocker, FanController, "mici")
+    controller = patched_controller(mocker, FanController)
     assert controller.update(60, True) == 30
     assert controller.update(90, True) == 30

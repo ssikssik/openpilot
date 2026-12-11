@@ -44,24 +44,6 @@ def test_the_catalogue_is_readable_and_populated(params):
   assert all(isinstance(p.get("name"), str) and p["name"] for p in params)
 
 
-def test_tesla_switches_have_a_dedicated_browser_group(settings):
-  _, by_name, _ = group_index(settings)
-  categories = build_menu_categories(settings, by_name)
-  driving = next(category for category in categories if category["id"] == "DRIVING")
-  tesla = next(group for group in driving["groups"] if group["id"] == "TESLA")
-  expected = ["TeslaAutoTurnSignals", "TeslaCanTrafficStop", "TeslaManualLaneSignals",
-              "TeslaModelDesireSignals", "TeslaModelPathSignals", "TeslaAutoSpeedLimit"]
-  assert tesla["count"] == 6
-  assert tesla["sections"][0]["items"] == expected
-  for category in categories:
-    for group in category["groups"]:
-      if group["id"] != "TESLA":
-        assert not set(expected).intersection(name for section in group["sections"] for name in section["items"])
-  wheel = by_name["TeslaAutoSpeedLimit"]
-  assert (wheel["control"], wheel["default"], wheel["min"], wheel["max"]) == ("toggle", 0, 0, 1)
-  assert '{"TeslaAutoSpeedLimit", {PERSISTENT, BOOL, "0"}}' in PARAMS_KEYS_PATH.read_text(encoding="utf-8")
-
-
 @pytest.mark.asyncio
 async def test_legacy_sound_catalog_exposes_and_saves_zero(tmp_path, monkeypatch):
   from openpilot.selfdrive.carrot.server.features import params as params_api, settings as settings_api
@@ -394,16 +376,17 @@ def test_settings_catalog_and_snapshot_follow_ray_capability_changes(monkeypatch
       assert snapshot["values"]["LongTuningKiV"] == 50
 
 
-def test_c3x_lite_hardware_setting_is_exposed(settings, params):
-  by_name = {p["name"]: p for p in params}
-  c3x_lite = by_name["HardwareC3xLite"]
-  assert (c3x_lite["min"], c3x_lite["max"], c3x_lite["default"]) == (0, 1, 0)
-  assert c3x_lite["control"] == "toggle"
-  assert c3x_lite["risk"] == "high"
-
-  vehicle = next(category for category in settings["menu"] if category["id"] == "VEHICLE")
-  device_hardware = next(group for group in vehicle["groups"] if group["id"] == "VEH_DEVICE")
-  assert device_hardware["params"] == ["CommaPedalEnabled", "HardwareC3xLite"]
+def test_removed_options_do_not_appear_in_catalog_or_registry(settings, params):
+  keys = {item["name"] for item in params}
+  registered = {line.split('"')[1] for line in PARAMS_KEYS_PATH.read_text().splitlines()
+                if line.lstrip().startswith('{"')}
+  for name in keys | registered:
+    assert not name.startswith(("LateralTorque", "CustomSteer", "Tesla"))
+    assert name not in {"HardwareC3xLite", "NNFF", "NNFFLite"}
+  _, by_name, _ = group_index(settings)
+  categories = build_menu_categories(settings, by_name)
+  driving = next(category for category in categories if category["id"] == "DRIVING")
+  assert all(group["id"] != "TESLA" for group in driving["groups"])
 
 
 def test_comma_pedal_toggle_is_default_off_and_under_device_hardware(settings, params):

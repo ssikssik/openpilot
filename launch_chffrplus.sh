@@ -186,15 +186,6 @@ function agnos_init {
   if [ "$(< /VERSION)" != "$AGNOS_VERSION" ]; then
     AGNOS_PY="$DIR/openpilot/system/hardware/tici/agnos.py"
     MANIFEST="$DIR/openpilot/system/hardware/tici/agnos.json"
-    MODEL="$(tr -d '\000\r\n' 2>/dev/null < /sys/firmware/devicetree/base/model | tr '[:upper:]' '[:lower:]')"
-    MODEL="${MODEL#comma }"
-    if [ "$MODEL" = "c3" ] || [ "$MODEL" = "tici" ]; then
-      MANIFEST="$DIR/openpilot/system/hardware/tici/agnos-tici.json"
-    fi
-    echo "AGNOS_PY=${AGNOS_PY}"
-    echo "MANIFEST=${MANIFEST}"
-    echo "MODEL=${MODEL}"
-
     # A completed inactive slot only needs activation and a reboot. Check this
     # before any network or standalone-UI dependency work.
     if python3 "$AGNOS_PY" --verify "$MANIFEST"; then
@@ -660,6 +651,16 @@ function show_startup_failure {
 }
 
 function launch {
+  # /TICI is also present on some AGNOS images; use the hardware model.
+  if [ -f /AGNOS ] || [ -f /TICI ]; then
+    local model
+    model="$(tr -d '\000\r\n' < /sys/firmware/devicetree/base/model | tr '[:upper:]' '[:lower:]')"
+    if [ "${model#comma }" != "mici" ]; then
+      echo "ssikssik-pilot supports comma four only on AGNOS." >&2
+      return 1
+    fi
+  fi
+
   # Protect the checkout throughout bootstrap, SCons and manager initialization.
   # The manager releases this inherited flock after init; background web/recovery
   # servers must not inherit it. Never delete the lock file itself.

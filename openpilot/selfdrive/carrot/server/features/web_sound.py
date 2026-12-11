@@ -65,14 +65,6 @@ def _sound_directory(params: Params) -> str:
   return "sounds_eng"
 
 
-def _is_tizi() -> bool:
-  try:
-    from openpilot.system.hardware import HARDWARE
-    return HARDWARE.get_device_type() == "tizi"
-  except Exception:
-    return False
-
-
 async def _send_sound_states(ws: web.WebSocketResponse) -> None:
   sm = messaging.SubMaster(["selfdriveState", "carrotMan", "carState"])
   params = Params()
@@ -85,7 +77,6 @@ async def _send_sound_states(ws: web.WebSocketResponse) -> None:
   engage_volume = 1.0
   sound_directory = "sounds_eng"
   emitted_countdown = 100
-  tizi = _is_tizi()
 
   while not ws.closed:
     sm.update(0)
@@ -124,7 +115,7 @@ async def _send_sound_states(ws: web.WebSocketResponse) -> None:
       sound_directory = _sound_directory(params)
       next_param_read = now + 1.0
 
-    signature = (alert, emitted_countdown, prompt_sequence, volume, engage_volume, sound_directory, tizi)
+    signature = (alert, emitted_countdown, prompt_sequence, volume, engage_volume, sound_directory)
     if signature != last_signature:
       sequence += 1
       await ws.send_json({
@@ -136,7 +127,7 @@ async def _send_sound_states(ws: web.WebSocketResponse) -> None:
         "volume": volume,
         "engageVolume": engage_volume,
         "soundDirectory": sound_directory,
-        "tizi": tizi,
+        "tizi": False,
       })
       last_signature = signature
 
