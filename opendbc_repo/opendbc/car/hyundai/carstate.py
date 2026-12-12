@@ -1087,7 +1087,7 @@ class CarState(CarStateBase):
     clu_ratio = ret.vCluRatio if ret.vCluRatio > 0.5 else 1.0
     navi_speed = allowance / SECTION_DISTANCE_SCALE / clu_ratio / max(self.speedcamSafetyFactor, 0.5)
     if navi_speed > section_speed:
-      ret.vehicleNaviSpeed = navi_speed
+      ret.vehicleNaviSpeed = float(navi_speed)
     # Keep spot deceleration only for a same-speed camera ahead (the end camera); no virtual distance.
     ahead = [event["target"] - self.totalDistance for event in self.vehicleNaviEvents
              if event["type"] == "camera" and event["speed"] == section_speed and event["target"] > self.totalDistance]
