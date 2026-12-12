@@ -16,7 +16,11 @@ def setup_controller(monkeypatch, *, mode=None, angle=True, camera=True):
     assert key != "SteerHandoverMode", "retired setting must not be read"
     return settings.get(key, 0)
 
-  params = NS(get_int=get_int, get_bool=lambda key: False)
+  def get(key, *, return_default):
+    assert return_default and key in ("StopGoStopStrength", "StopGoStartStrength")
+    return settings.get(key, carcontroller.DEFAULT_STRENGTH)
+
+  params = NS(get_int=get_int, get_bool=lambda key: False, get=get)
   monkeypatch.setattr(carcontroller, "Params", lambda: params)
   monkeypatch.setattr(hyundaicanfd, "Params", lambda: params)
   # Keep actual angle limiting, legacy authority and steering
