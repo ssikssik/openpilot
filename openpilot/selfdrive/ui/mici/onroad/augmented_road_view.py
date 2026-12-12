@@ -228,8 +228,11 @@ class AugmentedRoadView(CameraView):
     # Don't trigger click callback if bookmark was triggered
     if self._bookmark_icon.interacting():
       return
-    if ui_state.started and ui_state.obd_ble_dongle and mouse_pos.x >= self.rect.x + self.rect.width - SIDE_PANEL_WIDTH:
-      self._hud_renderer.show_side_labels()  # OBD side column tap: name its numbers for 5 s, stay on the driving screen
+    # owner 12-12: with the OBD dongle connected the first tap names the side numbers for 5 s and stays here; a tap while
+    # they show (or without the dongle) goes home as before
+    sm = ui_state.sm
+    if (ui_state.started and ui_state.obd_ble_dongle and sm.alive['obdData'] and sm['obdData'].connected and
+        self._hud_renderer.show_side_labels()):
       return
     super()._handle_mouse_release(mouse_pos)
 
@@ -318,8 +321,9 @@ class AugmentedRoadView(CameraView):
     # User preference: hide the passive DM character on the driving screen.
     ds_ms = (time.monotonic() - _t) * 1000.0
     _t = time.monotonic()
-    # Settled on the driving screen (hand-over after boot, or back from home after a tap): name the side numbers once.
-    shown = ui_state.started and abs(self.rect.x) < 1
+    # Driving screen scrolled in (hand-over after boot, or back from home): name the side numbers once. More than half
+    # in view, not "exactly settled": the scroller can rest a few px off 0, which left the labels out (owner 12-12 video).
+    shown = ui_state.started and abs(self.rect.x) < self.rect.width / 2
     if shown and not self._side_shown:
       self._hud_renderer.show_side_labels()
     self._side_shown = shown

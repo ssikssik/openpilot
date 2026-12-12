@@ -142,35 +142,83 @@ def calibrating_text(enabled: bool, ratio: float, samples: float, min_samples: i
   return f"속도 보정 중 {min(99, int(max(0.0, samples) * 100 / max(1, min_samples)))}%"
 
 
+# CPU-core + GPU usage bars next to the CPU/SR debug lines (owner 12-12). Pure helpers so the layout is testable.
+USAGE_PAD, USAGE_GAP, USAGE_SEP, USAGE_BAR_MAX = 3, 1, 4, 10  # px: box padding, gap between CPU bars, CPU|GPU gap, max bar
+
+
+def usage_bar_layout(x, right, n_cpu):
+  """Bars stretched to fill [x, right] (owner: as close to the CPU text and the Jetson badge as possible).
+
+  Returns (bar x list: n CPU bars then the GPU bar, bar width, separator x, box width) or None when the space cannot
+  hold 3 px bars. Bars never get wider than USAGE_BAR_MAX, so without a badge the box simply ends earlier.
+  """
+  bar_w = min(USAGE_BAR_MAX, (right - x - 2 * USAGE_PAD - (n_cpu - 1) * USAGE_GAP - USAGE_SEP) / (n_cpu + 1))
+  if n_cpu < 1 or bar_w < 3:
+    return None
+  xs = [x + USAGE_PAD + i * (bar_w + USAGE_GAP) for i in range(n_cpu)]
+  gpu_x = xs[-1] + bar_w + USAGE_SEP
+  return xs + [gpu_x], bar_w, xs[-1] + bar_w + USAGE_SEP / 2, gpu_x + bar_w + USAGE_PAD - x
+
+
+def usage_level(pct):
+  """0 normal (translucent white), 1 busy >= 85 % (amber), 2 saturated >= 95 % (red)."""
+  return 2 if pct >= 95 else 1 if pct >= 85 else 0
+
+
 # OBD side column (ObdBleDongle -> obdData). Pure helper so the rules are testable on a host.
 OBD_TIRE_STALE_NS = 30 * 10**9  # tiresMonoTime older than this shows "--"
 OBD_TIRE_LOW_PSI = 31.0  # below this the column shows that tire in red
 OBD_TIRE_NAMES = ("FL", "FR", "RL", "RR")
 OBD_SIDE_LABEL_SEC = 5.0  # what-is-this labels after entering the driving screen or tapping the column
+# Colours (owner 12-12, fixed): battery rows light green; power and the BMS limit turn orange while charging (regen).
+OBD_BATT_RGB, OBD_CHARGE_RGB = (200, 255, 215), (255, 160, 60)
 
 
-def obd_side_rows(tires, tires_mono_ns, now_ns, batt_temp):
-  """[(value, unit, label, kind)] top to bottom (owner 12-11: one number per item instead of the 2x2 tire grid).
+def obd_side_rows(tires, tires_mono_ns, now_ns, batt_temp, pack_voltage=math.nan, pack_power=math.nan,
+                  limit_out=math.nan, limit_in=math.nan):
+  """[(value, unit, label, kind, rgb)] top to bottom (owner 12-11: one number per item instead of the 2x2 tire grid).
 
-  kind picks the colour: "psi" | "low" | "tire_temp" | "batt_temp".
+  rgb: the battery group's colour (OBD_CHARGE_RGB for power and limit while charging, else OBD_BATT_RGB), None for the
+  fixed tire colours.
+
+  Owner 12-12 order: battery group (pack voltage, power kW + driving / - regen, BMS limit, battery temperature; EV
+  only) then tire group (pressure, temperature; white, a low tire red). kind: "volt" | "power" | "limit" | "batt_temp"
+  | "psi" | "low" | "tire_temp".
+  - limit (one line, smaller font; owner 12-12): follows the power row's sign. Discharging -> available discharge
+    power ("277", green), regen (power row shows a minus) -> available charge power with the same minus ("-147",
+    orange like the regen power). Unit "max" and drawn translucent and smaller so it reads as a side value, not the
+    current power (owner 12-12, over a box or a usage bar).
   - tire pressure: 4-tire average. An average hides one low tire (30 + 40 x 3 = 37.5), so when any read is below
     OBD_TIRE_LOW_PSI the lowest tire's psi and position show instead (kind "low", red).
   - tire temperature: 4-tire average.
   - battery temperature: BMS battTempMax; the caller passes NaN unless an EV profile is publishing, so the row only
     exists on EVs.
-  NaN tires are left out of the averages; '--' with no fresh read. tiresMonoTime and now_ns are both CLOCK_MONOTONIC.
+  NaN tires are left out of the averages. A row without a value is left out (owner 12-12: no "--"), so no fresh read
+  gives no tire rows at all. tiresMonoTime and now_ns are both CLOCK_MONOTONIC.
   """
   fresh = len(tires) == 4 and tires_mono_ns > 0 and 0 <= now_ns - tires_mono_ns <= OBD_TIRE_STALE_NS
   psi = [(t.pressurePsi, name) for t, name in zip(tires, OBD_TIRE_NAMES) if fresh and math.isfinite(t.pressurePsi)]
   temp = [t.temperatureC for t in tires if fresh and math.isfinite(t.temperatureC)]
   lowest = min(psi, default=None)
-  if lowest is not None and lowest[0] < OBD_TIRE_LOW_PSI:
-    rows = [(f"{lowest[0]:.1f}", lowest[1], "tire pressure", "low")]  # position in the unit slot: "29.8RR"
-  else:
-    rows = [(f"{sum(p for p, _ in psi) / len(psi):.1f}" if psi else "--", "psi", "tire pressure", "psi")]
-  rows.append((f"{round(sum(temp) / len(temp))}" if temp else "--", "°C", "tire temperature", "tire_temp"))
+  rows = []
+  if math.isfinite(pack_voltage) and pack_voltage > 0:
+    rows.append((f"{round(pack_voltage)}", "V", "pack voltage", "volt", OBD_BATT_RGB))
+  regen = math.isfinite(pack_power) and round(pack_power) < 0  # same test as the "-5" the power row shows
+  flow_rgb = OBD_CHARGE_RGB if regen else OBD_BATT_RGB
+  if math.isfinite(pack_power):
+    rows.append((f"{round(pack_power)}", "kW", "power", "power", flow_rgb))
+  limit = limit_in if regen else limit_out
+  if math.isfinite(limit) and limit > 0:
+    rows.append((f"{'-' if regen else ''}{round(limit)}", "max", "max charge" if regen else "max discharge", "limit",
+                 flow_rgb))
   if math.isfinite(batt_temp):
-    rows.append((f"{round(batt_temp)}", "°C", "battery temperature", "batt_temp"))
+    rows.append((f"{round(batt_temp)}", "°C", "battery temperature", "batt_temp", OBD_BATT_RGB))
+  if lowest is not None and lowest[0] < OBD_TIRE_LOW_PSI:
+    rows.append((f"{lowest[0]:.1f}", lowest[1], "tire pressure", "low", None))  # position in the unit slot: "29.8RR"
+  elif psi:
+    rows.append((f"{sum(p for p, _ in psi) / len(psi):.1f}", "psi", "tire pressure", "psi", None))
+  if temp:
+    rows.append((f"{round(sum(temp) / len(temp))}", "°C", "tire temperature", "tire_temp", None))
   return rows
 
 
@@ -252,7 +300,9 @@ class HudRenderer(Widget):
 
     self._can_draw_top_icons = True
     self._show_wheel_critical = False
-    self._badges_bottom = 0.0  # lowest y of the eGPU/CAN badges in the last _paint; the calibration badge goes below
+    self._badges_bottom = 0.0  # lowest y of the runtime badges in the last _paint; the calibration badge goes below
+    # leftmost x of the right badges (eGPU/Jetson, temperatures, calibration); the usage bars stop short of last frame's value
+    self._badges_left = self._badges_left_prev = float('inf')
     self._side_labels_until = 0.0  # monotonic s until the side column names show (show_side_labels)
 
     self._font_bold: rl.Font = gui_app.font(FontWeight.BOLD)
@@ -384,6 +434,7 @@ class HudRenderer(Widget):
     self._draw_steering_wheel(rect)
 
     self._badges_bottom = rect.y
+    self._badges_left_prev, self._badges_left = self._badges_left, float('inf')  # badges draw after the debug lines
     self._draw_egpu_badge(rect)
     self._draw_speed_calib_badge(rect)
 
@@ -442,6 +493,7 @@ class HudRenderer(Widget):
     rl.draw_rectangle_rounded_lines_ex(badge, 0.35, 8, 2 * scale, color)
     rl.draw_text_ex(font, text, rl.Vector2(badge.x + pad_x, badge.y + pad_y), font_size, 0, color)
     self._badges_bottom = max(self._badges_bottom, badge.y + badge.height)
+    self._badges_left = min(self._badges_left, badge.x)
     return badge
 
   def _draw_speed_calib_badge(self, rect: rl.Rectangle) -> None:
@@ -461,49 +513,65 @@ class HudRenderer(Widget):
     rl.draw_rectangle_rounded_lines_ex(badge, 0.35, 8, 2, yellow)
     rl.draw_text_ex(font, text, rl.Vector2(badge.x + pad_x, badge.y + pad_y), font_size, 0, yellow)
     self._badges_bottom = badge.y + badge.height
+    self._badges_left = min(self._badges_left, badge.x)
 
-  def show_side_labels(self) -> None:
-    self._side_labels_until = time.monotonic() + OBD_SIDE_LABEL_SEC
+  def show_side_labels(self) -> bool:
+    """Start the OBD_SIDE_LABEL_SEC labels. False when they are already up, so a tap then does its normal job."""
+    now = time.monotonic()
+    if now < self._side_labels_until:
+      return False
+    self._side_labels_until = now + OBD_SIDE_LABEL_SEC
+    return True
 
   def draw_obd_tires_side(self, rect: rl.Rectangle) -> None:
-    """Tire psi / tire degC / battery degC (EV), one line each in the black 60 px side column. Display only.
+    """OBD rows (obd_side_rows: battery group light green, tire group white), one line each in the black 60 px column.
 
     rect = the whole road view. Outside the HUD's scissor, so AugmentedRoadView calls it after end_scissor_mode. The
     traffic light and confidence ball are drawn after it (top of the column while engaged; a ball sliding down on low
     confidence covers the text). Owner 12-12: value 23 (the old grid's psi size, the smallest they read) with a tiny
-    unit on the same line, right-aligned, decimals kept. "40.3" + "psi" is ~72 px, wider than the column, so the rows
-    start at y 115: the psi row may reach x ~462 while the compact DM preview (x 382-466) begins at y 144.
-    For OBD_SIDE_LABEL_SEC after show_side_labels() the English names show left of the rows.
+    unit on the same line, right-aligned, decimals kept. "40.3" + "psi" is ~72 px, wider than the column (reaches x
+    ~462). Display only. For OBD_SIDE_LABEL_SEC after show_side_labels() the English names show left of the rows.
     """
     if not (ui_state.started and ui_state.obd_ble_dongle):
       return
     sm = ui_state.sm
     obd = sm['obdData']
-    batt = obd.battTempMax if obd.profile == "ev" and sm.alive['obdData'] else math.nan
-    rows = obd_side_rows(obd.tires, obd.tiresMonoTime, time.monotonic_ns(), batt)
-    colors = {"psi": rl.WHITE, "low": rl.Color(255, 70, 70, 255), "tire_temp": rl.Color(250, 199, 117, 255),  # amber
-              "batt_temp": rl.Color(105, 214, 242, 255)}  # cyan
-    font, right, first = self._font_display, rect.x + rect.width - 2, rect.y + 129
+    ev = obd.profile == "ev" and sm.alive['obdData']
+    rows = obd_side_rows(obd.tires, obd.tiresMonoTime, time.monotonic_ns(), obd.battTempMax if ev else math.nan,
+                         obd.packVoltage if ev else math.nan, obd.packPower if ev else math.nan,
+                         obd.availDischargePower if ev else math.nan, obd.availChargePower if ev else math.nan)
+    if not rows:
+      return
+    red = rl.Color(255, 70, 70, 255)
+    tire_colors = {"psi": rl.WHITE, "low": red, "tire_temp": rl.WHITE}
+    # 30 px rows from y 72: the top row's digits start under the confidence ball's black ring (y ~59), six rows end at
+    # y ~235. The compact DM preview's rect is x 382-466 but its eyes/label end at x ~456: the widest rows ("40.3psi",
+    # "-120kW") start at x ~462, so they never touch them.
+    first, pitch = rect.y + 72, 30
+    font, right = self._font_display, rect.x + rect.width - 2
     lefts = []
-    for i, (value, unit, _, kind) in enumerate(rows):
-      value_size, unit_size = measure_text_cached(font, value, 23), measure_text_cached(font, unit, 8)
-      top = first + 30 * i - value_size.y / 2
+    for i, (value, unit, _, kind, rgb) in enumerate(rows):
+      side = kind == "limit"  # the BMS limit: smaller and translucent, a side value under the power row
+      size = 16 if side else 23
+      color = rl.Color(*rgb, 140 if side else 255) if rgb is not None else tire_colors[kind]
+      value_size, unit_size = measure_text_cached(font, value, size), measure_text_cached(font, unit, 8)
+      top = first + pitch * i - value_size.y / 2
       baseline = top + value_size.y * 0.88  # KaiGenGothicKR ascent / (ascent + descent): units sit on the digits' baseline
       value_right = right - unit_size.x - 1
       lefts.append(value_right - value_size.x)
-      draw_text_ui_style(value, value_right, top, 23, colors[kind], font=font, border_width=1.0, shadow_offset=2.0,
+      draw_text_ui_style(value, value_right, top, size, color, font=font, border_width=1.0, shadow_offset=2.0,
                          align="right_top", y_offset=0.0)
       draw_text_ui_style(unit, right, baseline - unit_size.y * 0.88, 8,
-                         colors["low"] if kind == "low" else rl.Color(170, 170, 170, 235), font=font, border_width=0.0,
+                         red if kind == "low" else rl.Color(170, 170, 170, 140 if side else 235), font=font, border_width=0.0,
                          shadow_offset=1.0, align="right_top", y_offset=0.0)
     if time.monotonic() < self._side_labels_until:
       label_right = min(lefts) - 8
-      label_w = max(measure_text_cached(font, label, 23).x for _, _, label, _ in rows)
-      rl.draw_rectangle_rounded(rl.Rectangle(label_right - label_w - 8, first - 17, label_w + 14, 30 * (len(rows) - 1) + 34),
+      label_w = max(measure_text_cached(font, label, 23).x for _, _, label, _, _ in rows)
+      rl.draw_rectangle_rounded(rl.Rectangle(label_right - label_w - 8, first - 17, label_w + 14, pitch * (len(rows) - 1) + 34),
                                 0.15, 8, rl.Color(0, 0, 0, 170))
-      for i, (_, _, label, kind) in enumerate(rows):
-        draw_text_ui_style(label, label_right, first + 30 * i, 23, colors[kind], font=font, border_width=1.0,
-                           shadow_offset=2.0, align="right_center", y_offset=0.0)
+      for i, (_, _, label, kind, rgb) in enumerate(rows):
+        draw_text_ui_style(label, label_right, first + pitch * i, 23, rl.Color(*rgb, 255) if rgb is not None else tire_colors[kind],
+                           font=font, border_width=1.0, shadow_offset=2.0, align="right_center", y_offset=0.0)
 
   def _update_cruise_speed_animation(self, cruise_text: str) -> None:
     if self._cruise_speed_text_last == cruise_text:
@@ -822,9 +890,33 @@ class HudRenderer(Widget):
 
     draw_text_ui_style(sr_text, info_x, sr_y, side_font, rl.Color(255, 255, 255, 210), font=self._font_display, border_width=1.0, shadow_offset=8.0, align="left_top", y_offset=0.0)
 
+    # owner 12-12: CPU cores + GPU as bars as tall as the CPU/SR lines, filling the space from 3 px after the text to
+    # 3 px before the right badges (last frame's left edge) or info_right
+    right_limit = min(info_right if info_right is not None else float('inf'), self._badges_left_prev) - 3
+    self._draw_usage_bars(info_x + max(cpu_size.x, sr_size.x) + 3, cpu_y, sr_y + sr_size.y - cpu_y, right_limit)
+
     if road_name:
       draw_text_ui_style(road_name, info_x, road_y, side_font, rl.Color(255, 255, 255, 210), font=self._font_display, border_width=1.0, shadow_offset=8.0, align="left_top", y_offset=0.0)
 
+
+  def _draw_usage_bars(self, x: float, top: float, height: float, right_limit: float) -> None:
+    """Translucent box: one bar per CPU core (deviceState.cpuUsagePercent), a thin line, then the GPU bar
+    (gpuUsagePercent). Fill height = usage; amber >= 85 %, red >= 95 %. Skipped when it would not fit."""
+    ds = ui_state.sm['deviceState']
+    cpus = [max(0, min(100, int(u))) for u in ds.cpuUsagePercent]
+    layout = usage_bar_layout(x, right_limit, len(cpus)) if cpus else None
+    if layout is None or height < 12:
+      return
+    xs, bar_w, sep_x, width = layout
+    rl.draw_rectangle_rounded(rl.Rectangle(x, top, width, height), 0.2, 6, rl.Color(0, 0, 0, 110))
+    colors = (rl.Color(255, 255, 255, 150), rl.Color(250, 199, 117, 190), rl.Color(255, 80, 80, 190))
+    bar_top, bar_h = top + 4, height - 8
+    for bx, pct in zip(xs, cpus + [max(0, min(100, int(ds.gpuUsagePercent)))]):
+      rl.draw_rectangle_lines_ex(rl.Rectangle(bx, bar_top, bar_w, bar_h), 1, rl.Color(255, 255, 255, 70))
+      fill = (bar_h - 2) * pct / 100
+      if fill > 0:
+        rl.draw_rectangle_rec(rl.Rectangle(bx + 1, bar_top + bar_h - 1 - fill, bar_w - 2, fill), colors[usage_level(pct)])
+    rl.draw_line_ex(rl.Vector2(sep_x, bar_top), rl.Vector2(sep_x, bar_top + bar_h), 1, rl.Color(255, 255, 255, 110))
 
   def _get_gear_text(self) -> str:
     sm = ui_state.sm
@@ -924,6 +1016,9 @@ class HudRenderer(Widget):
     cur_x = panel_x + 18
 
     cur_y = int(panel_y + panel_h * 0.48 - cur_size.y * 0.5) - 2
+    true_y = cur_y - 8  # owner 12-12: true speed 8 px up, off the background's curled wave line
+    lift = 16 if true_text else 0  # big number + drive mode: ~10 px clear of the true speed (was ~2 px)
+    cur_y -= lift
     if true_text:
       # "100" over "(95)" (owner 12-09): same top (clear of the drive-mode label above), smaller number so the
       # true speed fits under it inside the panel instead of on the bottom wave / navi label row.
@@ -935,7 +1030,7 @@ class HudRenderer(Widget):
     if true_text:
       true_size = measure_text_cached(self._font_display, true_text, true_font)
       true_x = max(panel_x + 4, int(cur_x + (cur_size.x - true_size.x) * 0.5))  # centred under the big number
-      draw_text_ui_style(true_text, true_x, int(cur_y + cur_size.y - 14), true_font, rl.Color(210, 210, 210, 235),
+      draw_text_ui_style(true_text, true_x, int(true_y + cur_size.y - 14), true_font, rl.Color(210, 210, 210, 235),
                          font=self._font_display, border_width=1.0, shadow_offset=2.0, align="left_top", y_offset=0.0)
 
     mode_text, mode_color = self._get_driving_mode_text_and_color()
@@ -948,7 +1043,7 @@ class HudRenderer(Widget):
       mode_size = measure_text_cached(self._font_semi_bold, mode_text, mode_font)
 
       mode_x = panel_x + 5
-      mode_y = int(panel_y + panel_h * 0.05 - mode_size.y * 0.5 - 15)
+      mode_y = int(panel_y + panel_h * 0.05 - mode_size.y * 0.5 - 15) - lift  # still ~7 px under the wheel icon
 
       draw_text_ui_style(mode_text, mode_x, mode_y, mode_font, mode_color, font=self._font_display, border_width=1.0, shadow_offset=3.0, align="left_top", y_offset=0.0)
 

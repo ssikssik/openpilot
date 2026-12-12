@@ -132,6 +132,8 @@ The current `carrot_settings.json` contains **232 parameters**. The driver-monit
 | ej | 20 | Branch-specific settings |
 | Joongyu Lab | 36 | Branch-specific settings |
 
+With **Joongyu Lab** → `ObdBleDongle` enabled and the dongle connected, the C4 side panel shows tire pressure and temperature plus EV battery voltage, power, available power and temperature. Missing readings stay hidden. Tap the driving screen to show labels for five seconds. Tap again while the labels are visible to go home.
+
 
 
 ## ATC · Auto Turn
