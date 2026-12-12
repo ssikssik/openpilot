@@ -3,6 +3,7 @@ from collections import deque
 from pathlib import Path
 from types import SimpleNamespace
 
+import numpy as np
 import pytest
 
 from opendbc.can import CANParser
@@ -13,7 +14,7 @@ from opendbc.car.hyundai.carstate import (
   VEHICLE_SPEED_CAMERA_PARAM_UPDATE_FRAMES, is_canfd_navi_camera_active,
 )
 from opendbc.car.hyundai.navi_speedcam import SpeedcamPolicy
-from opendbc.car.hyundai.section_average import SectionAverage
+from opendbc.car.hyundai.section_average import DISTANCE_SCALE, SectionAverage
 from opendbc.car.hyundai.values import CAR, Buttons, HyundaiFlags
 
 ButtonType = structs.CarState.ButtonEvent.Type
@@ -1411,6 +1412,19 @@ TRUE_OVER_VEGO = 1.0074  # GPS / vEgo, largest drive median (2026-09-30)
 def _section_ret(v_ego=16.0):
   return SimpleNamespace(vEgo=v_ego, vehicleNaviSectionActive=True, vehicleNaviSpeed=80.0, speedLimitDistance=1.0,
                          vCluRatio=CLU_RATIO)
+
+
+@pytest.mark.parametrize(("cluster_kph", "expected"), [(94, 90), (94.5, 90), (95, 95 / 1.05), (96, 96 / 1.05)])
+def test_section_numpy_allowance_writes_car_state(monkeypatch, cluster_kph, expected):
+  state = _section_state()
+  state.speedcamSafetyFactor = 1.05
+  ret = structs.CarState(vEgo=24.0, vCluRatio=1.0, vehicleNaviSectionActive=True, vehicleNaviSpeed=90.0)
+  # Supply a NumPy allowance at the same boundary as the section speed calculation.
+  allowance = np.float64(cluster_kph * DISTANCE_SCALE)
+  monkeypatch.setattr(state.section_average, "allowance_kph", lambda now, distance: allowance)
+  state._apply_section_average(ret, True, False, False)
+  assert state.section_average.unlocked
+  assert ret.vehicleNaviSpeed == pytest.approx(expected)
 
 
 def test_section_stays_capped_until_unlocked():
