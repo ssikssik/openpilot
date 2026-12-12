@@ -525,9 +525,10 @@ def test_atc_is_directly_accessible_and_stock_settings_source_is_first(settings)
   assert [section["id"] for section in stock["sections"]] == ["VNAVI_SETTINGS", "VNAVI_TBT"]
   assert master["items"] == ["VehicleNaviAtcSeparateSettings"]
   assert by_name[master["items"][0]]["default"] == 0
-  assert "VehicleNaviAtcPreLaneChange" in tbt["items"]
-  assert by_name["VehicleNaviAtcPreLaneChange"]["default"] == 0
-  assert '{"VehicleNaviAtcPreLaneChange", {PERSISTENT, BOOL, "0"}}' in PARAMS_KEYS_PATH.read_text(encoding="utf-8")
+  assert "VehicleNaviAtcPreLaneChange" not in by_name
+  assert "AtcPreLaneChange" not in by_name
+  assert "VehicleNaviAtcPreLaneChange" not in PARAMS_KEYS_PATH.read_text(encoding="utf-8")
+  assert "AtcPreLaneChange" not in PARAMS_KEYS_PATH.read_text(encoding="utf-8")
 
   names = [name for group in (card, stock) for section in group["sections"] for name in section["items"]]
   assert len(names) == len(set(names))
@@ -541,11 +542,11 @@ def test_atc_is_directly_accessible_and_stock_settings_source_is_first(settings)
   assert not {"AutoTurnControl", "AutoTurnControlSpeedTurn", "AutoTurnControlTurnEnd", "AutoTurnMapChange", "AtcPreLaneChange", "UseHiPass"}.intersection(lane_change["items"])
   assert set(general["sections"][0]["items"]) == {
     "AutoTurnControl", "AutoTurnControlRightLaneChange", "AutoTurnControlSpeedTurn", "AutoTurnControlTurnEnd",
-    "AutoTurnMapChange", "AtcPreLaneChange",
+    "AutoTurnMapChange",
   }
   assert by_name["AutoTurnControlRightLaneChange"]["detail_parent"] == "AutoTurnControl"
-  assert (general["count"], stock["count"]) == (5, 9)
-  assert "UseHiPass" not in by_name
+  assert (general["count"], stock["count"]) == (4, 8)
+  assert "UseHiPass" not in by_name  # This branch has no HiPass toggle
   assert "UseHiPass" not in lane_change["items"]
   assert "AutoTurnControlRightLaneChange" in elsewhere
 

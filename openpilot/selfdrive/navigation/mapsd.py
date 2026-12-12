@@ -30,7 +30,11 @@ def stock_navi_map_active(sm, route_id: int, tracker, fresh_tbt: bool, enabled: 
   )
   if not (cm.vehicleNaviAvailable and (cm.xTurnInfo > 0 or guidance_only)):
     return False
-  if cm.remote or cm.nGoPosDist > 0 or cm.nGoPosTime > 0:
+  if cm.nGoPosDist > 0 or cm.nGoPosTime > 0:
+    return False
+  if hasattr(cm, 'externalRouteActive'):
+    return not bool(cm.externalRouteActive)
+  if cm.remote:
     return False
   return cm.activeCarrot not in (1, 2, 3)
 
@@ -88,7 +92,7 @@ def main():
   server.start_listener()
   params = Params()
   demand_checked, demand = 0., False
-  vehicle_navi_atc = False
+  vehicle_navi_route_drive = False
   mapbox_token = ''
   archive_created = 0.
   diagnostics = RuntimeDiagnostics('mapsd', cloudlog.event, interval=5.)
@@ -117,19 +121,22 @@ def main():
       if now >= demand_checked:
         demand = (params.get_bool('UsbGpuActive') or jetlink_map_demand(now=now) or
                   params.get_int('ClusterHudScreenMode') == 7 or preview_fresh(WEB_DEMAND_PATH))
-        vehicle_navi_atc = params.get_bool('VehicleNaviAtcControl')
-        token = os.environ.get('MAPBOX_TOKEN') or params.get('MapboxPublicKey') or ''
-        if isinstance(token, bytes):
-          token = token.decode('utf-8')
+        vehicle_navi_route_drive = params.get_bool('VehicleNaviAtcControl')
+        raw_token = os.environ.get('MAPBOX_TOKEN', '').strip() or params.get('MapboxPublicKey') or ''
+        if isinstance(raw_token, bytes):
+          raw_token = raw_token.decode('utf-8', errors='ignore')
+        token = raw_token.strip()
         if token != mapbox_token or (archive is not None and now - archive_created >= 3600):
           if archive is not None:
             archive.close()
           archive = renderer = None
           synthesizer.reset()
+          if token != mapbox_token:
+            map_failures = 0
           retry_at = next_render = 0.
           mapbox_token = token
         demand_checked = now + 1.
-      stock_navi_mode = stock_navi_map_active(sm, route_id, tracker, fresh_tbt, vehicle_navi_atc)
+      stock_navi_mode = stock_navi_map_active(sm, route_id, tracker, fresh_tbt, vehicle_navi_route_drive)
       if not stock_navi_mode:
         synthesizer.reset()
       ready = demand and (tracker is not None or stock_navi_mode) and gps is not None and fresh_tbt

@@ -45,8 +45,8 @@ def drive(monkeypatch):
   yield state
 
 
-# City ATC only crosses white dashed lines by itself; blue city lines mark bus lanes.
-CITY_AUTO_LINES = (10, 15)
+# WIP ATC accepts fresh white/blue dashed lines under its existing safety gates.
+CITY_AUTO_LINES = (10, 15, 30, 35)
 
 
 @pytest.mark.parametrize('controlled', [False, True])
@@ -57,7 +57,7 @@ def test_yellow_dashed_to_permitted_dashed_starts_without_torque(drive, line, co
   assert drive.step(10) == LCS.preLaneChange
   drive.cs.rightLaneLine = line
   assert drive.step(2) == LCS.preLaneChange
-  starts = controlled or line in CITY_AUTO_LINES
+  starts = True
   assert drive.step(8) == (LCS.laneChangeStarting if starts else LCS.preLaneChange)
   assert not drive.cs.steeringPressed
 
@@ -237,56 +237,12 @@ def test_branch_tunnel_guard_still_requires_torque(drive, field):
   assert drive.h.atc_dashed_count == 0
 
 
-def test_existing_freeway_pre_lane_move_remains_independent(drive):
-  drive.h.atcPreLaneChange = True
-  drive.cs.vehicleNaviControlledAccessRoad = True
-  drive.nav.atcType = 'fork left prepare'
-  drive.nav.xDistToTurn = 1000
-  drive.cs.leftLaneLine = 15
-  drive.step(40)
-  assert drive.h.atc_pre_lane_move
-  assert drive.h.lane_change_state == LCS.laneChangeStarting
 
 
-@pytest.mark.parametrize(('side', 'lane', 'count', 'move'), [
-  ('left', 1, 3, False), ('right', 3, 3, False), ('left', 2, 3, True),
-  ('right', 2, 3, True), ('right', 0, 0, True),
-])
-def test_ev4_lane_position_limits_freeway_preparation(drive, side, lane, count, move):
-  drive.h.atcPreLaneChange = True
-  drive.cs.vehicleNaviControlledAccessRoad = True
-  drive.cs.vehicleNaviCurrentLane, drive.cs.vehicleNaviLaneCount = lane, count
-  drive.nav.atcType = f'fork {side} prepare'
-  drive.nav.xDistToTurn = 1000
-  drive.step(5)
-  assert drive.h.atc_pre_lane_move == move
 
 
-@pytest.mark.parametrize(('side', 'direction'), [('left', 1), ('right', 2)])
-def test_city_turn_prepare_uses_current_lane_once(drive, side, direction):
-  drive.nav.atcType = f'turn {side} prepare'
-  drive.nav.xTurnInfo, drive.nav.xDistToTurn = direction, 400
-  drive.h.atcPreLaneChange = True
-  drive.cs.vehicleNaviCurrentLane, drive.cs.vehicleNaviLaneCount = 3, 5
-  setattr(drive.cs, side + 'LaneLine', 15)
-  assert drive.step(40) == LCS.laneChangeStarting
-  assert drive.h.auto_turn_signal == direction
-  drive.step(100, probability=0.0)
-  assert drive.h.lane_change_state == LCS.off
-  drive.cs.vehicleNaviCurrentLane = 2 if direction == 1 else 4
-  assert drive.step(40) == LCS.laneChangeStarting
 
 
-@pytest.mark.parametrize(('lane', 'distance', 'marking', 'bsd', 'fresh'), [
-  (3, 400, 15, False, True), (0, 400, 15, False, True), (2, 510, 15, False, True),
-  (2, 400, 11, False, True), (2, 400, 15, True, True), (2, 400, 15, False, False),
-])
-def test_city_turn_prepare_requires_lane_and_clear_boundary(drive, lane, distance, marking, bsd, fresh):
-  drive.h.atcPreLaneChange = True
-  drive.nav.atcType, drive.nav.xTurnInfo, drive.nav.xDistToTurn = 'turn right prepare', 2, distance
-  drive.cs.vehicleNaviCurrentLane, drive.cs.vehicleNaviLaneCount = lane, 3
-  drive.cs.rightLaneLine, drive.cs.rightBlindspot, drive.valid = marking, bsd, fresh
-  assert drive.step(40) == LCS.off
 
 
 def test_ev4_overtake_requires_same_direction_lane_on_ordinary_roads(drive):
@@ -322,32 +278,9 @@ def test_ev4_pass_nearer_exit_before_following_route_fork(drive):
   assert not h._earlier_exit(cs, nav)
 
 
-def test_ev4_navi_last_lane_arms_atc_and_middle_lane_survives_vision_flicker(drive):
-  h, cs, md, nav = drive.h, drive.cs, drive.md, drive.nav
-  h.ev4_lane_checks = True
-  h.atcPreLaneChange = True
-  cs.vehicleNaviControlledAccessRoad = True
-
-  # 1. Already in rightmost lane (2/2) even while vision still sees a wide shoulder as a lane:
-  #    auto_lane_change_enable MUST arm so exit-lane appearance can start cleanly.
-  cs.vehicleNaviCurrentLane, cs.vehicleNaviLaneCount = 2, 2
-  nav.atcType, nav.xDistToTurn = 'fork right', 300
-  drive.step(5)
-  assert h.auto_lane_change_enable
-
-  # 2. In middle lane (1/3) with vision momentarily losing outer right lane line (_is_last_lane=True):
-  #    pre-lane move MUST stay active and scale lookahead to 2500 m (2 lanes needed).
-  cs.vehicleNaviCurrentLane, cs.vehicleNaviLaneCount = 1, 3
-  md.laneLineProbs = [1.0, 1.0, 1.0, 0.0]
-  md.laneLines[3].y = [2.2] * 33
-  md.roadEdges[1].y = [2.2] * 33
-  nav.atcType, nav.xDistToTurn = 'fork right prepare', 2400
-  drive.step(10)
-  assert h._is_last_lane(h.right)
-  assert h.atc_pre_lane_move
 
 
-def test_ev4_highway_atc_accepts_regular_and_dusk_dashed_lines(drive):
+def test_wip_atc_does_not_promote_yellow_reading_to_dashed(drive):
   h, cs, nav = drive.h, drive.cs, drive.nav
   h.ev4_lane_checks = True
   cs.vehicleNaviControlledAccessRoad = True
@@ -355,28 +288,9 @@ def test_ev4_highway_atc_accepts_regular_and_dusk_dashed_lines(drive):
   nav.atcType, nav.xDistToTurn = 'fork right', 300
   # Dusk/night EV4 camera reads white dashed right divider as 20 -> must NOT be blocked as yellow.
   cs.rightLaneLine = 20
-  assert drive.step(25) == LCS.laneChangeStarting  # after the fixture's solid 21 hold
+  assert drive.step(25) == LCS.preLaneChange  # WIP does not reinterpret yellow as a dashed white line
 
 
-def test_ev4_city_turn_active_and_right_dusk_dashed_pre_lane(drive):
-  h, cs, nav = drive.h, drive.cs, drive.nav
-  h.ev4_lane_checks = True
-  h.atcPreLaneChange = True
-  cs.vehicleNaviControlledAccessRoad = False
-  cs.vehicleNaviCurrentLane, cs.vehicleNaviLaneCount = 2, 3
-  cs.rightLaneLine = 20  # dusk/night EV4 right dashed divider (lane 2 < count 3 -> not a centerline)
-  nav.atcType, nav.xTurnInfo, nav.xDistToTurn = 'turn right', 2, 120
-  assert drive.step(40) == LCS.laneChangeStarting
-
-  # Too close to the intersection (< 40 m) on active 'turn right' must NOT start a fresh lane change.
-  h2 = DesireHelper(fingerprint='KIA_EV4')
-  h2.atcPreLaneChange = True
-  h2.right.lane_available = True
-  h2.right.lane_change_available = True
-  h2.right.lane_line_info_raw = 10
-  cs.laneLineInfoMonoTime = int((drive.now - 0.01) * 1e9)
-  nav_close = NS(atcType='turn right', xTurnInfo=2, xDistToTurn=30)
-  assert h2._city_pre_lane_direction(cs, nav_close, drive.radar, True) == 0
 
 
 
@@ -449,48 +363,6 @@ def test_ev4_opposite_side_earlier_exit_does_not_block(drive):
   assert not h._earlier_exit(cs, nav)
 
 
-@pytest.mark.parametrize(('side', 'lane', 'count', 'move'), [
-  ('left', 1, 3, False), ('right', 3, 3, False), ('left', 2, 3, True),
-  ('right', 2, 3, True), ('right', 0, 0, True),
-])
-def test_ev4_lane_position_limits_freeway_preparation(drive, side, lane, count, move):
-  drive.h.atcPreLaneChange = True
-  drive.cs.vehicleNaviControlledAccessRoad = True
-  drive.cs.vehicleNaviCurrentLane, drive.cs.vehicleNaviLaneCount = lane, count
-  drive.nav.atcType = f'fork {side} prepare'
-  drive.nav.xDistToTurn = 1000
-  drive.step(5)
-  assert drive.h.atc_pre_lane_move == move
-
-
-@pytest.mark.parametrize(('side', 'direction'), [('left', 1), ('right', 2)])
-def test_city_turn_prepare_uses_current_lane_once(drive, side, direction):
-  drive.nav.atcType = f'turn {side} prepare'
-  drive.nav.xTurnInfo, drive.nav.xDistToTurn = direction, 400
-  drive.h.atcPreLaneChange = True
-  drive.cs.vehicleNaviCurrentLane, drive.cs.vehicleNaviLaneCount = 3, 5
-  setattr(drive.cs, side + 'LaneLine', 15)
-  assert drive.step(40) == LCS.laneChangeStarting
-  assert drive.h.auto_turn_signal == direction
-  assert drive.h.atc_lane_change
-  drive.step(100, probability=0.0)
-  assert drive.h.lane_change_state == LCS.off
-  drive.cs.vehicleNaviCurrentLane = 2 if direction == 1 else 4
-  assert drive.step(40) == LCS.laneChangeStarting
-
-
-@pytest.mark.parametrize(('lane', 'distance', 'marking', 'bsd', 'fresh'), [
-  (3, 400, 15, False, True), (0, 400, 15, False, True), (2, 510, 15, False, True),
-  (2, 400, 11, False, True), (2, 400, 15, True, True), (2, 400, 15, False, False),
-])
-def test_city_turn_prepare_requires_lane_and_clear_boundary(drive, lane, distance, marking, bsd, fresh):
-  drive.h.atcPreLaneChange = True
-  drive.nav.atcType, drive.nav.xTurnInfo, drive.nav.xDistToTurn = 'turn right prepare', 2, distance
-  drive.cs.vehicleNaviCurrentLane, drive.cs.vehicleNaviLaneCount = lane, 3
-  drive.cs.rightLaneLine, drive.cs.rightBlindspot, drive.valid = marking, bsd, fresh
-  assert drive.step(40) == LCS.off
-
-
 def test_automatic_atc_never_crosses_a_recent_solid_line(drive):
   # 3d0 2026-12-05 21:44:39: the right line stayed solid 11 (its stamp stopped moving) and ATC still crossed it.
   drive.cs.rightLaneLine = 11
@@ -527,37 +399,12 @@ def test_unverified_lamp_opposite_to_atc_needs_driver_torque(drive):
   assert drive.step(8) == LCS.laneChangeStarting
 
 
-@pytest.mark.parametrize('side', ['left', 'right'])
-@pytest.mark.parametrize('fault', ['stale_inputs', 'can_invalid', 'stale_line', 'unknown_line', 'front', 'rear', 'radar_fault'])
-def test_pre_lane_both_sides_require_full_admission(drive, side, fault):
-  drive.h.atcPreLaneChange = True
-  drive.cs.vehicleNaviControlledAccessRoad = True
-  drive.nav.atcType, drive.nav.xDistToTurn = f'fork {side} prepare', 1500
-  setattr(drive.cs, side + 'LaneLine', 15)
-  if fault == 'stale_inputs':
-    drive.valid = False
-  elif fault == 'can_invalid':
-    drive.cs.canValid = False
-  elif fault == 'stale_line':
-    drive.stale_line = True
-  elif fault == 'unknown_line':
-    setattr(drive.cs, side + 'LaneLine', 0)
-  elif fault == 'front':
-    setattr(drive.radar, 'leadsLeft' if side == 'left' else 'leadsRight', [{'status': True, 'dRel': 3., 'vRel': 0.}])
-  elif fault == 'rear':
-    drive.cs.tbtRearInputsAvailable = False
-  else:
-    drive.radar.radarErrors.radarFault = True
-  assert drive.step(50) != LCS.laneChangeStarting
-
-
-@pytest.mark.parametrize('side', ['left', 'right'])
-def test_pre_lane_both_sides_start_after_confirmation(drive, side):
-  drive.h.atcPreLaneChange = True
-  drive.cs.vehicleNaviControlledAccessRoad = True
-  drive.nav.atcType, drive.nav.xDistToTurn = f'fork {side} prepare', 1500
-  setattr(drive.cs, side + 'LaneLine', 15)
-  assert drive.step(50) == LCS.laneChangeStarting
+def test_oem_blindspot_vetoes_automatic_atc(drive):
+  drive.cs.rightLaneLine = 15
+  drive.cs.rightBlindspotOem = True
+  assert drive.step(30) == LCS.preLaneChange
+  drive.cs.rightBlindspotOem = False
+  assert drive.step(10) == LCS.laneChangeStarting
 
 
 @pytest.mark.parametrize('cancel_first', [False, True])
