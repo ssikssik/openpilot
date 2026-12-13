@@ -80,11 +80,11 @@ class TestDesireHelperStalkRequest:
     self.left_count = 0
 
   def update(self, left_blinker=True, lane_change_prob=0.5, press=False, counters=True, lever=0, v_kph=90.0, lines=None,
-             tunnel=False, torque=0.0, roundabout=False, driver_valid=False, driver_direction=0, indicator_fresh=True, pressed=False):
+             tunnel=False, torque=0.0, roundabout=False, driver_valid=False, driver_direction=0, indicator_fresh=True, pressed=None):
     if press:
       self.left_count = (self.left_count + 1) % 256
     car = SimpleNamespace(canValid=True, leftBlinker=left_blinker, rightBlinker=False, vEgo=v_kph / 3.6, aEgo=0.0,
-                          trailerConnected=False, leftBlindspot=False, rightBlindspot=False, steeringTorque=torque, steeringPressed=pressed, blinkerLever=lever,
+                          trailerConnected=False, leftBlindspot=False, rightBlindspot=False, steeringTorque=torque, steeringPressed=(torque != 0.0) if pressed is None else pressed, blinkerLever=lever,
                           naviTunnel=tunnel, naviRoundabout=roundabout,
                           turnSignalDriverValid=driver_valid, turnSignalDriverDirection=driver_direction)
     if counters:
@@ -477,7 +477,7 @@ class TestAtcPhysicalIndicator:
     self.helper.right.lane_line_info_edge_detect = True
     assert self.update(left_blinker=False) == LCS.laneChangeStarting
     self.carrot_man.atcType = ""
-    assert self.update(left_blinker=False, torque=20.) == LCS.laneChangeStarting
+    assert self.update(left_blinker=False, torque=20., pressed=False) == LCS.laneChangeStarting
     assert self.update(left_blinker=False, torque=-500., pressed=True) == LCS.laneChangeStarting
 
   def test_turn_origin_persists_through_lamp_feedback_and_ends_with_desire(self):
