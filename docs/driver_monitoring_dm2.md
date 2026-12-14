@@ -160,8 +160,8 @@ leave the default ON unchanged. With the setting on, an unavailable camera still
 automatically selects interaction monitoring. Turning monitoring off removes
 that fallback too and may violate applicable laws or driving requirements.
 
-The three-CANCEL gesture sets the separate internal
-`DriverMonitoringSessionDisabled` marker without changing the persistent setting.
+The three-CANCEL gesture saves `DriverMonitoringEnabled=False`. The internal
+`DriverMonitoringSessionDisabled` marker is separate from this persistent setting.
 Manager start and ignition-on clear this session marker only. Monitoring is
 enabled when `DriverMonitoringEnabled` is true and the session marker is false.
 A saved Web OFF survives later drives and restarts until the user manually turns
@@ -183,8 +183,7 @@ and lockout fields remain neutral. Restoration constructs new runtime
 awareness state under the stored mode rather than treating restart as attention
 evidence. Any existing ignition-cycle `DriverTooDistracted` lockout remains
 persistent and is reloaded across a manager restart in the same ignition cycle.
-The CANCEL sequence is therefore a session monitoring switch, not another
-awareness reset and not a way to select mode 0.
+After three CANCEL presses, re-enable monitoring explicitly in Carrot Web.
 
 ### Original steering touch input (2026-09-28)
 
@@ -287,10 +286,13 @@ generator.
   release-to-press edges, held packets, lost releases, timeout restart, other
   button reset, invalid/stale state and automatic CANCEL echo rejection.
   Dispatcher coverage checks that the third fresh physical CANCEL press writes
-  the session marker, retries until observed and publishes a valid neutral
+  the persistent OFF setting, retries until observed and publishes a valid neutral
   disabled state. Manager coverage clears that marker at ignition-on or manager
-  start and keeps dm2d alive while
-  stopping ordinary onroad model execution. Disabled Driver View coverage keeps
+  start, keeps dm2d alive, and stops the model process only for a saved
+  DriverMonitoringEnabled OFF; under the session marker the process keeps
+  running and test_dm_session_pause covers its in-process inference pause and
+  the Driver View exception. Process replay ignores the temporary marker.
+  Resuming inference starts a fresh timing window. Disabled Driver View coverage keeps
   face preview while driver-state consumers gate alerts, lockout, forceDecel and
   the onroad driver-monitor indicator from the published disabled state.
 - Stock/DM2 policy, daemon-adapter and Bluetooth tests cover

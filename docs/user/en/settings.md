@@ -615,4 +615,4 @@ See [stock navigation routes and ATC](lane-change.md#stock-navigation-routes-and
 
 ## Speed limit source at cruise engagement
 
-With `AutoRoadSpeedOnEngage` enabled, a valid road limit from stock or external navigation takes priority. If unavailable, supported vehicles can use the cluster speed sign for up to 150 m after it disappears. Time spent stopped does not count toward this distance. This setting does not continuously follow speed limits after engagement.
+With `AutoRoadSpeedOnEngage` enabled, a valid road limit from stock or external navigation takes priority. If unavailable, ccNC vehicles can use the cluster speed sign for up to 150 m after it disappears. Time spent stopped does not count toward this distance. This setting does not continuously follow speed limits after engagement. On the first engagement of the drive, RES/+ raises a lower set speed to the limit. After any engagement, including SET/- or automatic engagement, RES/+ recalls the previous set speed.

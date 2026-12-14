@@ -2427,3 +2427,21 @@ def test_section_average_numpy_float64_cruise_writes_python_float_to_capnp():
 
   assert isinstance(ret.vehicleNaviSpeed, float)
   assert ret.vehicleNaviSpeed == pytest.approx(115.0 / 1.1)
+
+
+@pytest.mark.parametrize("cached, metric, ts_ns, bus_timeout, size, expected", [
+  ({"SPEEDLIMIT": 50}, True, 1_500_000_000, False, 32, 50.0),       # fresh sign
+  (None, True, 1_500_000_000, False, 32, 0.0),                      # 0x162 never seen on the cam bus
+  ({"SPEEDLIMIT": 50}, True, 800_000_000, False, 32, 0.0),          # 1.2 s old: the cached dict keeps stale values
+  ({"SPEEDLIMIT": 50}, True, 1_500_000_000, True, 32, 0.0),         # cam bus timeout
+  ({"SPEEDLIMIT": 50}, True, 1_500_000_000, False, 24, 0.0),        # wrong frame size
+  ({"SPEEDLIMIT": 255}, True, 1_500_000_000, False, 32, 0.0),       # invalid
+  ({"SPEEDLIMIT": 0}, True, 1_500_000_000, False, 32, 0.0),         # blank sign
+  ({"SPEEDLIMIT": 30}, False, 1_500_000_000, False, 32, 30 * 1.609344),  # mph cluster
+])
+def test_cluster_speed_limit_reads_only_a_fresh_valid_0x162(cached, metric, ts_ns, bus_timeout, size, expected):
+  cs = CarState.__new__(CarState)
+  cs.ccnc_0x162, cs.is_metric = cached, metric
+  cp = SimpleNamespace(_last_update_nanos=2_000_000_000)
+  cam = SimpleNamespace(ts_nanos={"CCNC_0x162": {"SPEEDLIMIT": ts_ns}}, bus_timeout=bus_timeout, dat={0x162: bytes(size)})
+  assert cs._cluster_speed_limit(cp, cam) == pytest.approx(expected)
