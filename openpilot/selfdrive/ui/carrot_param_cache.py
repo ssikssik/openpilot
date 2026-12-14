@@ -83,6 +83,7 @@ class RealtimeUiParamSnapshot:
   record_audio: bool = False
   is_metric: bool = False
   always_on_dm: bool = False
+  dm_enabled: bool = True  # DriverMonitoringEnabled and no temporary session marker
 
 
 @dataclass(frozen=True)
@@ -119,6 +120,7 @@ def read_realtime_ui_params(params) -> RealtimeUiParamSnapshot:
     record_audio=params.get_bool("RecordAudio"),
     is_metric=params.get_bool("IsMetric"),
     always_on_dm=params.get_bool("AlwaysOnDM"),
+    dm_enabled=params.get_bool("DriverMonitoringEnabled") and not params.get_bool("DriverMonitoringSessionDisabled"),
   )
 
 

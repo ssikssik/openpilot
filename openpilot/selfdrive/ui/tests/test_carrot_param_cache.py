@@ -222,14 +222,25 @@ def test_border_snapshot_prepares_op_long_text_without_changing_order():
 
 
 def test_realtime_ui_snapshot_reads_all_values_once():
-  params = FakeParams({"RecordAudio": 1, "IsMetric": 1, "AlwaysOnDM": 0})
+  params = FakeParams({"RecordAudio": 1, "IsMetric": 1, "AlwaysOnDM": 0,
+                       "DriverMonitoringEnabled": 1, "DriverMonitoringSessionDisabled": 1})
 
   assert read_realtime_ui_params(params) == RealtimeUiParamSnapshot(
     record_audio=True,
     is_metric=True,
     always_on_dm=False,
+    dm_enabled=False,  # temporary session marker
   )
-  assert params.calls == ["RecordAudio", "IsMetric", "AlwaysOnDM"]
+  assert params.calls == ["RecordAudio", "IsMetric", "AlwaysOnDM",
+                          "DriverMonitoringEnabled", "DriverMonitoringSessionDisabled"]
+
+
+def test_realtime_ui_snapshot_dm_enabled_follows_setting_and_session():
+  base = {"RecordAudio": 0, "IsMetric": 1, "AlwaysOnDM": 0}
+  on = FakeParams({**base, "DriverMonitoringEnabled": 1, "DriverMonitoringSessionDisabled": 0})
+  off = FakeParams({**base, "DriverMonitoringEnabled": 0, "DriverMonitoringSessionDisabled": 0})
+  assert read_realtime_ui_params(on).dm_enabled
+  assert not read_realtime_ui_params(off).dm_enabled
 
 
 def test_pending_store_rejects_stale_screen_record_until_acknowledged():

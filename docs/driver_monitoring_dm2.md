@@ -43,6 +43,7 @@ allowance after input, rather than immediately resuming camera evaluation.
   forceDecel and lockout. Ignition cycles and manager/device restarts do not
   re-enable monitoring. Explicitly enable DriverMonitoringEnabled in Carrot Web
   to resume. Driver View retains face preview with neutral enforcement.
+  A temporary session marker alone pauses inference without relaunching the model process.
 
 ## Stock boundary and state transitions
 

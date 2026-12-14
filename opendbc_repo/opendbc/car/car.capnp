@@ -335,6 +335,8 @@ struct CarState {
     guidanceMatches @2 :Bool; # explicit TBT agrees in both distance and direction
   }
 
+  clusterSpeedLimit @146 :Float32; # joongyu01: road-limit sign the cluster shows (CAN-FD CCNC 0x162 SPEEDLIMIT), kph; 0 blank, stale or unknown. Read only by AutoRoadSpeedOnEngage, never folded into speedLimit
+
   struct VehicleNaviExitPoint {
     source @0 :UInt8; # 1 stub (0x09A/0x4B5 branch point), 2 taper (0x094 ptype 16 lane zone start)
     side @1 :UInt8; # stubs: 0 unknown, 1 left, 2 right; tapers: 0

@@ -44,7 +44,7 @@ class DriverPreview(Widget):
     # Parent views may not call us at all while offroad.
     if self._started_frame != ui_state.started_frame:
       self._reset_expression()
-    visible = (not self._closed and ui_state.started and
+    visible = (not self._closed and ui_state.started and (ui_state.dm_enabled or not self.compact) and
                (sm['selfdriveState'].enabled or ui_state.always_on_dm) and not alert_visible)
     if not visible:
       self._reset_expression()
