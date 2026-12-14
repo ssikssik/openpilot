@@ -19,6 +19,8 @@ Echo filtering uses a short correlation window immediately after an automatic ca
 
 The three-CANCEL gesture saves `DriverMonitoringEnabled=False`. Monitoring stays off across ignition cycles and manager/device restarts until you explicitly turn `DriverMonitoringEnabled` on again in Carrot Web settings. The gesture does not change `DriverMonitoringMode` or `CarrotVisionEnabled`.
 
+A temporary pause signal alone suspends inference while keeping the model process running. Clearing the signal leaves the OFF setting saved by three CANCEL presses unchanged.
+
 ## Four operating cases
 
 | Camera and mode | Alert timing | Interaction and forward attention |

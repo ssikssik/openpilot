@@ -612,3 +612,7 @@ After confirmed turn entry, the TBT indicator ends its hold as the wheel returns
 The ATC right lane-change distance uses 0m for off and 50m steps up to 500m. The former ON setting migrates to 250m at restart.
 
 See [stock navigation routes and ATC](lane-change.md#stock-navigation-routes-and-atc) for common CAN-FD reception and ATC scope.
+
+## Speed limit source at cruise engagement
+
+With `AutoRoadSpeedOnEngage` enabled, a valid road limit from stock or external navigation takes priority. If unavailable, supported vehicles can use the cluster speed sign for up to 150 m after it disappears. Time spent stopped does not count toward this distance. This setting does not continuously follow speed limits after engagement.
