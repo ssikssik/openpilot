@@ -1,0 +1,10 @@
+{
+  "schema": 1,
+  "abi": 3,
+  "arch": "aarch64",
+  "rust": "1.94.1",
+  "inputs": "9871f8d73ba61daeb6cc0a21d5727f6881953f26acd8b3c666fc88d03ba78343",
+  "files": {
+    "libcarrot_onroad.so": "c053d1ded04db73f1da7828ae8f06c9575a6b4ff6125f4abd36b38e4be9d78a7"
+  }
+}

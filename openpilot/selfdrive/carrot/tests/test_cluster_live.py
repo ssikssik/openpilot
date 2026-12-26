@@ -450,3 +450,20 @@ def test_mainline_preview_badge_requires_confirmation_and_yields_to_external_rou
   assert vehicle_navi_fork_preview_badge(sm) == 'MAIN 381m'
   sm['carrotMan'].externalRouteActive = True
   assert not vehicle_navi_fork_preview_badge(sm)
+
+
+def test_carrot_plus_requires_live_lateral_acceptance():
+  from types import SimpleNamespace
+  from openpilot.selfdrive.carrot.cruise_display import carrot_cruise_label, SECTION
+
+  class Stream(dict):
+    pass
+
+  assert carrot_cruise_label(SimpleNamespace()) == "Carrot"
+  sm = Stream(carState=SimpleNamespace(parallaxAutoState=SECTION),
+              carControl=SimpleNamespace(latActive=True, actuators=SimpleNamespace(parallaxActive=True)),
+              controlsState=SimpleNamespace(parallaxSteeringActive=True))
+  sm.valid, sm.alive = dict.fromkeys(sm, True), dict.fromkeys(sm, True)
+  assert carrot_cruise_label(sm) == "Carrot+"
+  sm.alive["controlsState"] = False
+  assert carrot_cruise_label(sm) == "Carrot"
