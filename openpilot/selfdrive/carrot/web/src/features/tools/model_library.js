@@ -1,5 +1,6 @@
 "use strict";
 const EN = {
+  status_pending: "Selection saved. Checking status again.",
   title: "Driving models", external: "External model", internal: "Internal model",
   internal_next: "Internal model after restart",
   internal_help: "Used without an external GPU or when it disconnects. Park, turn ignition off and reboot comma to apply. Cheddar, Scarab and K-model Nav compile on first use. External Jetson/eGPU selection is independent.",
@@ -11,7 +12,7 @@ const EN = {
   host_running: "Jetlink host running", app_pick: "Sent to Jetlink host",
   noo: "NOO supported", no_noo: "NOO not supported", shared: "N16 Nav, K-model Nav and Springbock NOO v8 support navigation inputs. The v8 model requires Jetson. An eGPU uses standard Springbock.",
   px_changes: "Training changes",
-  px_summary: "The model was trained with additional recent drives and driver takeovers. The map encoder now distinguishes different road images. Carrot runs Parallax without a map. NOO v8 keeps its separate route input. Steering and speed predictions may change.",
+  px_summary: "The model was trained with additional recent drives and driver takeovers. Extra wide and cabin window inputs are for the optional shadow comparison only. Carrot runs Parallax without a map. NOO v8 keeps its separate route input. Steering and speed predictions may change.",
   px_watch: "Watch for · The model may change lanes or turn unexpectedly and may take an exit from the wrong lane. It may drift on highways and does not reliably stop for pedestrians.",
   v8_warning: "⚠ Caution", v8_confirm: "Experimental Jetson model. Steering and acceleration may change. Road performance is unverified. Select only while parked.",
   orin_label: "Jetson Orin USB · reconnect after parking", orin_default: "Existing connection",
@@ -80,9 +81,9 @@ function internalInfo(library) {
 async function action(kind, model, host = null) {
   try {
     const response = await postJson("/api/egpu/model/library", { action: kind, model });
-    renderLibrary(response.library, true, host);
+    if (!response.status_pending) renderLibrary(response.library, true, host);
     if ((kind === "select" || kind === "select_internal" || kind === "orin") && typeof showAppToast === "function") {
-      showAppToast(t(kind === "select_internal" ? "internal_saved" : "saved"));
+      showAppToast(t(response.status_pending ? "status_pending" : kind === "select_internal" ? "internal_saved" : "saved"));
     }
     globalThis.CarrotEgpuModel?.refresh();
     return true;
@@ -204,7 +205,7 @@ export function renderLibrary(library, force = false, host = null) {
   editor.append(text("p", t("shared")));
   if ([library.selected, library.effective].some(id => id === V8_ID || id === "springbock")) {
     const card = document.createElement("details");
-    card.append(text("summary", "Jetson Parallax V4.2.14 · 9d7d0728e778 · " + t("px_changes")),
+    card.append(text("summary", "Jetson Parallax V4.2.25 · 4e49f4939dae · " + t("px_changes")),
       text("p", t("px_summary")));
     editor.append(card, text("p", t("px_watch")));
   }

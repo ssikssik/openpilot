@@ -35,6 +35,7 @@ from openpilot.selfdrive.controls.lib.desire_lib.bus_lane import (
 )
 from openpilot.selfdrive.controls.lib.desire_lib.atc_gap import target_front_clear, target_front_clearance
 from openpilot.selfdrive.controls.lib.desire_lib.city_lane_signal import CityLaneSignal, city_signal_direction
+from openpilot.selfdrive.controls.lib.desire_lib.exit_window import ExitWindow
 from openpilot.selfdrive.controls.lib.desire_lib.maneuver_classifier import classify_maneuver_type
 from openpilot.selfdrive.controls.lib.desire_lib.lever import LEVER_LATCHED, LEVER_REQUEST_WAIT_S, LaneCrossing, LeverForcedTurn, LeverRequestWait, lever_maneuver
 
@@ -198,6 +199,12 @@ class DesireHelper:
     self.atc_dashed_time = 0.0
     self.lane_change_busy_time = 0.0       # last time the FSM was out of off
     self.atc_pre_lane_cancel_time = -1e9   # last driver torque cancel of a pre-lane move
+    self.exit_window = ExitWindow()
+    try:
+      from openpilot.common.big_model_catalog import lab_active
+      self.shadow_exit = lab_active()
+    except Exception:
+      self.shadow_exit = False
     self.atc_repeat_crossed = False
 
     # auto overtake & return (configurable min cruise speed, speed drop %, max drop %, slow duration, cooldown)
@@ -1871,6 +1878,7 @@ class DesireHelper:
     prev_lane_change_state = self.lane_change_state
     lever_decided_turn = False
 
+    self.desireLog = ""
     # per-side compute (좌/우 모두)
     self._process_sides(carstate, modeldata, radarState)
     if trailer_maneuver_blocked:
@@ -2175,6 +2183,27 @@ class DesireHelper:
     else:
       self.auto_lane_change_enable = False
       self.next_lane_change = False
+
+    # PC candidate only. Write its reason to the model log, never into the steering FSM.
+    if getattr(self, "shadow_exit", False) and not trailer_maneuver_blocked and self.atc_type in ("fork right prepare", "fork right"):
+      rs = self.right
+      front_ok = target_front_clear(radarState)
+      rear_ok = (getattr(carstate, 'tbtRearInputsAvailable', False) and not any((
+        getattr(carstate, 'tbtRightRearBlocked', True), getattr(carstate, 'rightBlindspot', True),
+        getattr(carstate, 'rightBlindspotOem', True), rs.bsd_hold_counter, rs.side_object_detected)))
+      reason = self.exit_window.observe(atc_now, getattr(carrotMan, 'xDistToTurn', 0) or 0, v_ego,
+        preparing=self.atc_type == 'fork right prepare', active=right_atc_lane_change,
+        valid=atc_valid and lateral_active and carstate.canValid and not trailer_maneuver_blocked
+              and line_stamp > 0 and 0 <= atc_now - line_stamp < .35,
+        driver=driver_enabled or carstate.steeringPressed, earlier=earlier_exit,
+        last_lane=self._is_last_lane(rs), opening=rs.edge_available and (rs.lane_available_trigger or rs.lane_appeared),
+        raw=rs.lane_line_info_raw, front=front_ok, rear=rear_ok, clear=atc_inputs_clear,
+        available=rs.lane_change_available and rs.lane_change_available_geom)
+      self.desireLog += (f" EX={reason} raw={rs.lane_line_info_raw} d={self.atc_dashed_count}"
+                         f" arm={int(self.exit_window.armed >= 0)} open={int(auto_lane_change_trigger)}"
+                         f" front={int(front_ok)} rear={int(rear_ok)} side={int(rs.side_object_detected)}")
+    else:
+      self.exit_window.reset()
 
     # The fork cue may already say "canceled" when modeld samples the
     # driver's countersteer. The live blinker side is then gone. Use the

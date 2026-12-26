@@ -319,3 +319,24 @@ def test_internal_choice_api_saves_pending_without_live_switch(feature, monkeypa
   assert result.status == 200
   assert I.selected() == key
   assert I.effective_id() == 'cd210'
+
+
+@pytest.mark.parametrize("kind,key", [("select_internal", "scarab"), ("select", "flip-flop")])
+def test_selection_survives_status_error(feature, monkeypatch, tmp_path, kind, key):
+  from openpilot.common import big_model_catalog as catalog
+  from openpilot.selfdrive.modeld import model_library
+  monkeypatch.setenv("CARROT_BIG_MODEL_DIR", str(tmp_path))
+
+  class Request:
+    async def json(self):
+      return {"action": kind, "model": key}
+
+  def fail():
+    raise OSError("cannot read status")
+
+  monkeypatch.setattr(model_library, "status", fail)
+  response = asyncio.run(feature.api_library(Request()))
+  assert response.status == 200
+  assert json.loads(response.body) == {"ok": True, "status_pending": True, "library": None}
+  saved = catalog.internal_id(pending=True) if kind == "select_internal" else catalog.preferences()["selected"]
+  assert saved == key

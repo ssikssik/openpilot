@@ -1354,6 +1354,7 @@ struct LongitudinalPlan @0xe00b5b3eba12876c {
   smoothLeadMinRange @69 :Float32;
   smoothLeadAccel @70 :Float32;
   smoothLeadJerk @71 :Float32;
+  signalFollowGreen @72 :Bool; # paired green evidence while following, never permission to depart
 
   solverExecutionTime @35 :Float32;
 
