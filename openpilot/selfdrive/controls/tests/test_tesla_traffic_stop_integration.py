@@ -76,7 +76,7 @@ def test_reset_does_not_apply_optional_constraint(native):
 def planner_factory(native, monkeypatch):
   from openpilot.selfdrive.controls.lib import longitudinal_planner as module
 
-  params = NS(get_int=lambda key: 0, get_float=lambda key: 50. if key == "VEgoStopping" else 20.)
+  params = NS(get_bool=lambda key: False, get_int=lambda key: 0, get_float=lambda key: 50. if key == "VEgoStopping" else 20.)
   monkeypatch.setattr(module, "Params", lambda: params)
   monkeypatch.setattr(module.cloudlog, "event", lambda *args, **kwargs: None)
   clock = [N]
@@ -127,6 +127,31 @@ def planner_factory(native, monkeypatch):
       return planner
     return planner, sm, carrot, update
   return create
+
+
+@pytest.mark.parametrize("limit,ratio,expected", [(72., 1., 19.7), (54., 1., 15.), (72., .98, 19.6)])
+def test_dash_compensates_only_unadjusted_cruise(planner_factory, tmp_path, monkeypatch, limit, ratio, expected):
+  from opendbc.car.tesla.dash_speed import DashSpeed
+
+  planner, sm, carrot, update = planner_factory(enabled=False, speed=20.)
+  planner.tesla_dash = DashSpeed("TESLA_MODEL_Y", tmp_path / "dash.json")
+  for speed in (18., 22.):
+    for _ in range(600):
+      planner.tesla_dash.observe(speed, speed + .3, 0.)
+  sm.updated = dict.fromkeys(sm, True)
+  sm["carState"].vCluRatio = ratio
+  carrot.update = lambda *args: limit
+  solve = planner.mpc.update
+  targets = []
+
+  def capture(*args, **kwargs):
+    targets.append(args[3])
+    return solve(*args, **kwargs)
+
+  monkeypatch.setattr(planner.mpc, "update", capture)
+  update(0.)
+  assert targets == pytest.approx([expected], abs=.01)
+  assert planner.mpc.solution_status == 0
 
 
 @pytest.mark.parametrize('blocked', [None, 'force_decel', 'second_lead'])
