@@ -1476,11 +1476,10 @@ def create_ccnc_messages(CP, packer, CAN, frame, CC, CS, hud_control,
 
   md = CS.modelV2
   if not hasattr(create_ccnc_messages, '_lane_line_check') or frame % 100 == 0:
-    create_ccnc_messages._lane_line_check = Params().get_int("LaneLineCheck")
-  if not hasattr(create_ccnc_messages, '_lane_type_mode') or frame % 100 == 0:
-    # HDA1 only (= values.is_hda1_ccnc here: this runs on CAN-FD camera SCC only): an HDA2 camera has its own lane type,
-    # and a setting restored from another car must not hide its lines
-    create_ccnc_messages._lane_type_mode = 0 if CP.flags & HyundaiFlags.CANFD_HDA2 else Params().get_int("CcncLaneTypeDetection")
+    params = getattr(CS, 'control_params', None) or Params()
+    create_ccnc_messages._lane_line_check = params.get_int("LaneLineCheck")
+    # An HDA2 camera provides its own lane type.
+    create_ccnc_messages._lane_type_mode = 0 if CP.flags & HyundaiFlags.CANFD_HDA2 else params.get_int("CcncLaneTypeDetection")
   if not hasattr(create_ccnc_messages, '_camera_sync'):
     create_ccnc_messages._camera_sync = CameraSync()
   lane_line_check = create_ccnc_messages._lane_line_check

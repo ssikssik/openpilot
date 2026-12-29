@@ -90,7 +90,7 @@ class Car:
     self.can_sock = messaging.sub_sock('can', timeout=20)
     self.sm = messaging.SubMaster(['pandaStates', 'carControl', 'onroadEvents', 'carrotMan', 'longitudinalPlan',
                                    'radarState', 'modelV2', 'drivingModelData', 'xiaogeVision', 'customReservedRawData2',
-                                   'liveParameters', 'livePose', 'selfdriveState', 'lateralPlan', 'carrotNavi'])
+                                   'liveParameters', 'livePose', 'selfdriveState', 'lateralPlan', 'carrotNavi'], inline_recv=True)
     self.pm = messaging.PubMaster(['sendcan', 'carState', 'carParams', 'carOutput', 'customReservedRawData1', 'carrotNativeSignal'])
 
     self.can_rcv_cum_timeout_counter = 0
@@ -685,7 +685,7 @@ class Car:
       floats = ('CarrotCruiseDecel', 'CarrotCruiseAtcDecel')
       ints += ('VehicleNaviCanControl', 'VehicleNaviCurveSpeedFactor', 'AutoCurveSpeedLowerLimit', 'VehicleNaviCurveCtrlEnd',
                'AutoNaviSpeedCtrlMode', 'EnableCornerRadar', 'CanfdBlinkerKickMode', 'HyundaiCameraSCC',
-               'AutoCruiseControl', 'SpeedFromPCM', 'PaddleMode')
+               'AutoCruiseControl', 'SpeedFromPCM', 'PaddleMode', 'LaneLineCheck', 'CcncLaneTypeDetection')
       bools = ('VehicleNaviSchoolZoneControl', 'VehicleNaviRampCurveControl', 'VehicleNaviDecelCancel', 'VehicleNaviDecelCancelBox',
                'VehicleNaviDecelCancelMobileZone', 'VehicleNaviDecelCancelBump', 'VehicleNaviDecelCancelUnknown',
                'VehicleNaviDecelCancelEarlyWarning', 'VehicleNaviSectionAvgControl')
