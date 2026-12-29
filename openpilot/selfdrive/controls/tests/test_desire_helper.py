@@ -29,7 +29,7 @@ def make_car_state(left_blinker=False):
 class TestDesireHelperDriverIntent:
   def setup_method(self):
     self.helper = DesireHelper()
-    self.helper._update_params_periodic = lambda: None
+    self.helper._update_params_periodic = lambda indicator_settings=None: None
     self.helper._process_sides = lambda car, model, radar: None
     self.helper._check_desire_state = lambda model, car, maneuver: None
     self.helper.laneChangeNeedTorque = 0
@@ -120,7 +120,7 @@ class TestDesireHelperDriverIntent:
 class TestAtcNoPreLaneMove:
   def setup_method(self):
     self.helper = DesireHelper()
-    self.helper._update_params_periodic = lambda: None
+    self.helper._update_params_periodic = lambda indicator_settings=None: None
     self.helper._process_sides = lambda car, model, radar: None
     self.helper._check_desire_state = lambda model, car, maneuver: None
     self.helper.laneChangeNeedTorque = 0
@@ -176,7 +176,7 @@ class TestAtcNoPreLaneMove:
 class TestAutoOvertakeAndReturn:
   def setup_method(self):
     self.helper = DesireHelper()
-    self.helper._update_params_periodic = lambda: None
+    self.helper._update_params_periodic = lambda indicator_settings=None: None
     self.helper._process_sides = lambda car, model, radar: None
     self.helper._check_desire_state = lambda model, car, maneuver: None
     self.helper.autoOvertakeEnabled = True
@@ -706,7 +706,7 @@ class TestAutoOvertakeAndReturn:
 class TestPostMergeLeftLaneChange:
   def setup_method(self):
     self.helper = DesireHelper()
-    self.helper._update_params_periodic = lambda: None
+    self.helper._update_params_periodic = lambda indicator_settings=None: None
     self.helper._process_sides = lambda *args, **kwargs: None
     self.helper._check_desire_state = lambda *args, **kwargs: None
     self.helper.vehicleNaviJunctionAssist = True
@@ -971,7 +971,7 @@ class TestPostMergeLeftLaneChange:
 class TestKeepRightFromLane1:
   def setup_method(self):
     self.helper = DesireHelper()
-    self.helper._update_params_periodic = lambda: None
+    self.helper._update_params_periodic = lambda indicator_settings=None: None
     self.helper._process_sides = lambda *args, **kwargs: None
     self.helper._check_desire_state = lambda *args, **kwargs: None
     self.helper.keepRightLaneTime = 30
@@ -1185,7 +1185,7 @@ class TestRearFarLaneChangeGuard:
     self.helper.right.lane_line_info_mod = 5
     self.helper.right.lane_change_available_geom = True
     self.helper.right.lane_change_available = True
-    self.helper._update_params_periodic = lambda: None
+    self.helper._update_params_periodic = lambda indicator_settings=None: None
     self.helper._process_sides = self._stub_sides
 
   def _stub_sides(self, carstate, modeldata, radarState):

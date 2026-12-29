@@ -30,7 +30,7 @@ def _helper() -> DesireHelper:
   helper.right.lane_line_info_mod = 0
   helper.right.lane_change_available_geom = True
   helper.right.lane_change_available = True
-  helper._update_params_periodic = lambda: None
+  helper._update_params_periodic = lambda indicator_settings=None: None
   helper._process_sides = lambda *a, **k: None
   return helper
 
