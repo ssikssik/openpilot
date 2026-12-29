@@ -155,7 +155,8 @@ class NaviTurn:
           packets.append((timestamp, address, values))
     # Recalculations cannot disappear behind a later SEGMENT in the same update.
     # Process SEGMENT first at equal receipts; discard stubs at the reset receipt.
-    packets.sort(key=lambda item: (item[0], item[1] != self.segment))
+    if len(packets) > 1:
+      packets.sort(key=lambda item: (item[0], item[1] != self.segment))
     for timestamp, address, values in packets:
       self.seen[address] = max(self.seen.get(address, 0), timestamp)
       if address == self.segment:
