@@ -690,16 +690,17 @@ def test_city_drops_obscured_lane_when_width_fails_to_reappear(city_drive, monke
 
 
 @pytest.mark.parametrize('permission', ['tbt_lane_request', 'bluetooth_lane_request'])
-def test_existing_kick_right_lamp_cannot_stand_in_for_city_lead(city_drive, monkeypatch, permission):
+def test_existing_kick_right_lamp_cannot_stand_in_for_city_lead(city_drive, permission):
   d = city_drive
   d.h.params = NS(get_int=lambda name: 2 if name == 'AutoBlinkerControl' else 0,
                   get_bool=lambda name: name in ('CanfdBlinkerKick', 'AtcPreLaneChange'), get_float=lambda _: 0.)
   d.h._update_params_periodic = DesireHelper._update_params_periodic.__get__(d.h)
-  monkeypatch.setattr('openpilot.selfdrive.controls.lib.desire_helper.read_json', lambda path, default:
-                      {'time': d.now, 'direction': 2, 'mask': 2, permission: 'accepted:1'}
-                      if path.name == 'boundary-indicator.json' else {})
   d.cs.rightBlinker, d.cs.blinkerLamp = True, 2
-  d.step(12)
+  d.cs.kickLaneRequest = 3 if permission == 'tbt_lane_request' else 2
+  d.cs.kickIndicatorMask = 2
+  for _ in range(12):
+    d.cs.kickLaneRequestMonoTime = d.cs.kickIndicatorMaskMonoTime = int(d.now * 1e9)
+    d.step()
   assert d.h.city_lane_signal.request_ns == 0
   if permission == 'tbt_lane_request':
     assert d.h.tbt_lane_signal
